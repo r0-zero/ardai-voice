@@ -1,0 +1,1685 @@
+/*
+ * ardai-voiced: talk to ardai.
+ *
+ *   microphone -> VAD + wake word (openWakeWord, or ASR on short speech)
+ *              -> the turn until its endpoint -> Whisper (whisper.cpp / sherpa-onnx)
+ *              -> ardaid (the same conversation, tools and approvals as Mod+A)
+ *              -> the answer as it streams, sentence by sentence -> speech -> speaker
+ *
+ * Threads: proc (audio frames: VAD, wake word, endpoint), asr (one recognition at a time),
+ * tts (one sentence at a time), player (the speaker), and main (state, ardaid, the control
+ * socket). Everything runs on this PC; no audio leaves it.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <cjson/cJSON.h>
+
+#include "ardaic.h"
+#include "asr.h"
+#include "audio.h"
+#include "conf.h"
+#include "fast.h"
+#include "fifo.h"
+#include "oww.h"
+#include "text.h"
+#include "tts.h"
+#include "turn.h"
+#include "vad.h"
+#include "wav.h"
+
+#define RATE 16000
+#define FRAME VAD_FRAME               /* 32 ms */
+#define HIST_SEC 32                   /* audio kept for pre-roll and the turn */
+#define HIST (RATE * HIST_SEC)
+#define WAKE_BACK (RATE * 18 / 10)    /* audio before a detection that holds the name */
+#define CHECK_SEC 3                   /* asr wake: the start of a segment that is checked */
+#define MAX_CLIENTS 16
+
+enum mode { M_IDLE, M_LISTEN, M_THINK, M_SPEAK, M_MUTED };
+static const char *const mode_names[] = {"idle", "listening", "thinking", "speaking", "muted"};
+
+enum ev_type {
+	EV_WAKE,     /* openWakeWord fired; the proc thread already listens */
+	EV_SPEECH,   /* listening: speech started */
+	EV_TURN,     /* listening: the turn ended (pcm: from before the name to the end) */
+	EV_TIMEOUT,  /* listening: nobody spoke */
+	EV_SEGMENT,  /* idle: a stretch of speech that may start with the name (asr wake) */
+	EV_BARGE,    /* speech while ardai talks (barge_in=vad) */
+	EV_ASR,      /* a recognition finished */
+	EV_PLAYED,   /* the speaker has played everything */
+	EV_FAST_TEXT, /* a piece of the fast lane's answer (text) */
+	EV_FAST_END,  /* the fast lane is done (kind: enum fast_result) */
+	EV_AUDIO_ERR,
+};
+
+enum asr_kind { A_TURN, A_CHECK, A_SEGMENT };
+
+struct ev {
+	enum ev_type type;
+	float *pcm;
+	size_t n;
+	int kind;          /* EV_ASR: enum asr_kind */
+	int by_oww;        /* EV_TURN, EV_ASR: the turn began with the wake word classifier */
+	int followup;      /* EV_SEGMENT, EV_ASR: heard in the follow-up window (no name needed) */
+	long long t_end;   /* ms when the speech ended (for latency) */
+	long long t_asr;   /* EV_ASR: ms the recognition took */
+	char *text;        /* EV_ASR, EV_FAST_TEXT, EV_FAST_END: the question */
+	unsigned gen;      /* EV_FAST_*: the question it belongs to */
+	char lang[8];
+	struct ev *next;
+};
+
+/* ---- shared state ---- */
+
+static struct conf cf;
+static struct vad *vad;
+static struct oww *ww;
+static int ww_on;               /* a wake word classifier is loaded */
+static int asr_wake;            /* wake by ASR on short speech */
+static struct asr *asr;
+static struct tts *tts;
+static struct audio_in *ain;
+static struct audio_out *aout;
+static struct fifo play;
+static atomic_int mode = M_IDLE;
+static atomic_llong followup_until; /* ms: speech before this needs no wake word */
+static atomic_int quit;
+static atomic_int listen_now;   /* ctl "listen": the proc thread starts a turn */
+static int evfd = -1;
+static pthread_mutex_t evmu = PTHREAD_MUTEX_INITIALIZER;
+static struct ev *evhead, *evtail;
+static int no_ardai;            /* --echo: answer with what was heard (tests, bench) */
+static int bench;               /* --bench: one turn, then print timings and exit */
+static int input_ended;         /* a file input ran out */
+
+static long long
+now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void
+logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void
+logf_(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	fputs("ardai-voiced: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
+	va_end(ap);
+}
+
+static void
+post(struct ev *e)
+{
+	uint64_t one = 1;
+
+	e->next = NULL;
+	pthread_mutex_lock(&evmu);
+	if (evtail)
+		evtail->next = e;
+	else
+		evhead = e;
+	evtail = e;
+	pthread_mutex_unlock(&evmu);
+	if (write(evfd, &one, sizeof one) < 0) {
+		/* the counter cannot overflow here */
+	}
+}
+
+static struct ev *
+take_ev(void)
+{
+	struct ev *e;
+
+	pthread_mutex_lock(&evmu);
+	e = evhead;
+	if (e) {
+		evhead = e->next;
+		if (!evhead)
+			evtail = NULL;
+	}
+	pthread_mutex_unlock(&evmu);
+	return e;
+}
+
+static struct ev *
+ev_new(enum ev_type t)
+{
+	struct ev *e = calloc(1, sizeof *e);
+
+	if (e)
+		e->type = t;
+	return e;
+}
+
+static void
+ev_free(struct ev *e)
+{
+	if (!e)
+		return;
+	free(e->pcm);
+	free(e->text);
+	free(e);
+}
+
+/* ---- proc thread: frames ---- */
+
+static int16_t hist[HIST];
+static long long hist_pos; /* samples recorded so far */
+
+static void
+hist_put(const int16_t *s, int n)
+{
+	for (int i = 0; i < n; i++)
+		hist[(hist_pos + i) % HIST] = s[i];
+	hist_pos += n;
+}
+
+/* samples [from, hist_pos) as floats; from is clipped to what is kept */
+static float *
+hist_copy(long long from, size_t *n)
+{
+	float *p;
+
+	if (from < hist_pos - HIST + FRAME)
+		from = hist_pos - HIST + FRAME;
+	if (from < 0)
+		from = 0;
+	*n = (size_t)(hist_pos - from);
+	p = malloc(sizeof(float) * (*n ? *n : 1));
+	if (!p)
+		return NULL;
+	for (size_t i = 0; i < *n; i++)
+		p[i] = hist[(from + (long long)i) % HIST] / 32768.0f;
+	return p;
+}
+
+static void
+post_audio(enum ev_type t, long long from, int by_oww, int followup, long long t_end)
+{
+	struct ev *e = ev_new(t);
+
+	if (!e)
+		return;
+	e->pcm = hist_copy(from, &e->n);
+	e->by_oww = by_oww;
+	e->followup = followup;
+	e->t_end = t_end;
+	post(e);
+}
+
+static struct turn_params
+listen_params(void)
+{
+	struct turn_params p;
+
+	turn_defaults(&p);
+	p.on = cf.vad_on;
+	p.off = cf.vad_off;
+	p.end_silence = cf.end_silence;
+	p.max_turn = cf.max_turn;
+	p.wait = cf.listen_wait;
+	return p;
+}
+
+static void *
+proc_main(void *arg)
+{
+	int16_t fr[FRAME], owbuf[OWW_STEP];
+	float ff[FRAME];
+	int own = 0, listening = 0, by_oww = 0, barge_frames = 0;
+	long long listen_from = 0, seg_from = -1;
+	struct turn t, idle_t;
+	struct turn_params lp = listen_params(), ip = lp;
+	char err[300];
+
+	ip.wait = 0;
+	ip.end_silence = cf.end_silence;
+	turn_begin(&idle_t, &ip);
+	while (!quit) {
+		int r = audio_in_read(ain, fr, FRAME), m;
+		float prob;
+
+		if (r <= 0) {
+			struct ev *e = ev_new(EV_AUDIO_ERR);
+
+			if (e)
+				post(e);
+			break;
+		}
+		hist_put(fr, FRAME);
+		for (int i = 0; i < FRAME; i++)
+			ff[i] = fr[i] / 32768.0f;
+		prob = vad_prob(vad, ff);
+		if (prob < 0)
+			prob = 0;
+		m = mode;
+		if (m == M_MUTED) {
+			listening = 0;
+			continue;
+		}
+		/* push to talk */
+		if (atomic_exchange(&listen_now, 0) && !listening) {
+			listening = 1;
+			by_oww = 0;
+			listen_from = hist_pos - FRAME;
+			turn_begin(&t, &lp);
+			mode = M_LISTEN;
+			m = M_LISTEN;
+		}
+		/* wake word: idle, and (stricter) while ardai thinks or talks */
+		if (ww_on && !listening) {
+			int take = FRAME;
+			const int16_t *src = fr;
+
+			while (take) {
+				int k = OWW_STEP - own < take ? OWW_STEP - own : take;
+
+				memcpy(owbuf + own, src, sizeof(int16_t) * k);
+				own += k, src += k, take -= k;
+				if (own == OWW_STEP) {
+					own = 0;
+					if (oww_feed(ww, owbuf, err, sizeof err) < 0) {
+						logf_("wake word: %s", err);
+						continue;
+					}
+					float thr = m == M_IDLE ? cf.wake_threshold
+								: cf.wake_threshold_speaking;
+					if (oww_score(ww, 0) >= thr) {
+						struct ev *e = ev_new(EV_WAKE);
+
+						oww_reset(ww);
+						listening = 1;
+						by_oww = 1;
+						listen_from = hist_pos - WAKE_BACK;
+						turn_begin(&t, &lp);
+						/* still speaking: "ardai, ..." in one breath */
+						if (prob >= cf.vad_on) {
+							t.speaking = 1;
+							t.start_frame = 0;
+							t.last_speech = 0;
+						}
+						mode = M_LISTEN;
+						m = M_LISTEN;
+						if (e)
+							post(e);
+						break;
+					}
+				}
+			}
+		}
+		if (listening) {
+			enum turn_event te = turn_feed(&t, prob);
+
+			if (te == TURN_START) {
+				struct ev *e = ev_new(EV_SPEECH);
+
+				if (e)
+					post(e);
+			} else if (te == TURN_END || te == TURN_MAX) {
+				listening = 0;
+				mode = M_THINK;
+				post_audio(EV_TURN, listen_from, by_oww, 0,
+					   now_ms() - (te == TURN_END ? cf.end_silence : 0));
+			} else if (te == TURN_TIMEOUT) {
+				struct ev *e = ev_new(EV_TIMEOUT);
+
+				listening = 0;
+				mode = M_IDLE;
+				if (e)
+					post(e);
+			}
+			continue;
+		}
+		/* idle speech: the name by ASR, or a follow-up question without it */
+		{
+			int fu = now_ms() < followup_until;
+
+			if ((asr_wake || fu) && (m == M_IDLE || (asr_wake && m == M_SPEAK))) {
+				enum turn_event te = turn_feed(&idle_t, prob);
+
+				if (te == TURN_START) {
+					/* the start frame, pre-roll included, in samples */
+					seg_from = hist_pos -
+						   (long long)(idle_t.frame - idle_t.start_frame) * FRAME;
+				} else if ((te == TURN_END || te == TURN_MAX) && seg_from >= 0) {
+					post_audio(EV_SEGMENT, seg_from, 0, fu,
+						   now_ms() - (te == TURN_END ? cf.end_silence : 0));
+					seg_from = -1;
+					turn_begin(&idle_t, &ip);
+				}
+			} else if (idle_t.frame) {
+				seg_from = -1;
+				turn_begin(&idle_t, &ip);
+			}
+		}
+		/* barge-in by voice (only with headphones or echo cancellation) */
+		if (cf.barge == BARGE_VAD && m == M_SPEAK) {
+			barge_frames = prob >= cf.vad_on ? barge_frames + 1 : 0;
+			if (barge_frames * 32 >= 400) {
+				struct ev *e = ev_new(EV_BARGE);
+
+				barge_frames = 0;
+				listening = 1;
+				by_oww = 0;
+				listen_from = hist_pos - (long long)RATE * 6 / 10;
+				turn_begin(&t, &lp);
+				t.speaking = 1;
+				t.start_frame = 0;
+				t.last_speech = 0;
+				mode = M_LISTEN;
+				if (e)
+					post(e);
+			}
+		}
+	}
+	return NULL;
+}
+
+/* ---- asr thread ---- */
+
+struct job {
+	float *pcm;
+	size_t n, n_check; /* A_CHECK: only the first n_check samples are recognized */
+	int kind, by_oww, followup;
+	long long t_end;
+	struct job *next;
+};
+
+static pthread_mutex_t jmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
+static struct job *jhead;
+static int asr_running; /* under jmu: a job is being recognized */
+
+static void
+asr_submit(float *pcm, size_t n, int kind, int by_oww, int followup, long long t_end)
+{
+	struct job *j = calloc(1, sizeof *j), **p;
+
+	if (!j) {
+		free(pcm);
+		return;
+	}
+	j->pcm = pcm;
+	j->n = n;
+	j->n_check = kind == A_CHECK && n > (size_t)RATE * CHECK_SEC ? (size_t)RATE * CHECK_SEC : n;
+	j->kind = kind;
+	j->by_oww = by_oww;
+	j->followup = followup;
+	j->t_end = t_end;
+	pthread_mutex_lock(&jmu);
+	for (p = &jhead; *p; p = &(*p)->next)
+		;
+	*p = j;
+	pthread_cond_signal(&jcv);
+	pthread_mutex_unlock(&jmu);
+}
+
+static void *
+asr_main(void *arg)
+{
+	char text[4096], lang[8], err[300];
+
+	while (!quit) {
+		struct job *j;
+		struct ev *e;
+		long long t0;
+
+		pthread_mutex_lock(&jmu);
+		while (!jhead && !quit)
+			pthread_cond_wait(&jcv, &jmu);
+		j = jhead;
+		if (j) {
+			jhead = j->next;
+			asr_running = 1;
+		}
+		pthread_mutex_unlock(&jmu);
+		if (!j)
+			break;
+		t0 = now_ms();
+		if (asr_run(asr, j->pcm, j->kind == A_CHECK ? j->n_check : j->n, cf.language, cf.asr_prompt, text, sizeof text, lang,
+			    sizeof lang, err, sizeof err) < 0) {
+			logf_("speech recognition: %s", err);
+			text[0] = 0;
+		}
+		e = ev_new(EV_ASR);
+		if (e) {
+			e->kind = j->kind;
+			e->by_oww = j->by_oww;
+			e->t_end = j->t_end;
+			e->t_asr = now_ms() - t0;
+			e->text = strdup(text);
+			e->followup = j->followup;
+			snprintf(e->lang, sizeof e->lang, "%s", lang);
+			/* a long segment whose start holds the name is recognized again whole; a
+			   wake word turn's audio is kept for the wake clips */
+			if ((j->kind == A_CHECK && j->n_check < j->n) || j->by_oww) {
+				e->pcm = j->pcm;
+				e->n = j->n;
+				j->pcm = NULL;
+			}
+			e->type = EV_ASR;
+			post(e);
+		}
+		free(j->pcm);
+		free(j);
+		pthread_mutex_lock(&jmu);
+		asr_running = 0;
+		pthread_mutex_unlock(&jmu);
+	}
+	return NULL;
+}
+
+/* ---- fast lane thread ---- */
+
+static struct fast *fl;
+static atomic_uint fast_gen;
+static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fcv = PTHREAD_COND_INITIALIZER;
+static char *fq_text;
+static char fq_lang[8];
+static unsigned fq_gen;
+
+static void
+fast_submit(const char *q, const char *lang, unsigned gen)
+{
+	pthread_mutex_lock(&fmu);
+	free(fq_text);
+	fq_text = strdup(q);
+	snprintf(fq_lang, sizeof fq_lang, "%s", lang);
+	fq_gen = gen;
+	pthread_cond_signal(&fcv);
+	pthread_mutex_unlock(&fmu);
+}
+
+static int
+fast_piece(const char *piece, void *ud)
+{
+	unsigned gen = *(unsigned *)ud;
+	struct ev *e;
+
+	if (gen != fast_gen)
+		return 0;
+	e = ev_new(EV_FAST_TEXT);
+	if (e) {
+		e->text = strdup(piece);
+		e->gen = gen;
+		post(e);
+	}
+	return 1;
+}
+
+static void *
+fast_main(void *arg)
+{
+	char err[300];
+
+	while (!quit) {
+		char *q;
+		char lang[8];
+		unsigned gen;
+		enum fast_result r;
+		struct ev *e;
+
+		pthread_mutex_lock(&fmu);
+		while (!fq_text && !quit)
+			pthread_cond_wait(&fcv, &fmu);
+		q = fq_text;
+		fq_text = NULL;
+		snprintf(lang, sizeof lang, "%s", fq_lang);
+		gen = fq_gen;
+		pthread_mutex_unlock(&fmu);
+		if (!q)
+			break;
+		err[0] = 0;
+		r = fast_ask(fl, q, lang, fast_piece, &gen, err, sizeof err);
+		if (err[0])
+			logf_("%s", err);
+		e = ev_new(EV_FAST_END);
+		if (e) {
+			e->kind = (int)r;
+			e->gen = gen;
+			e->text = q;
+			snprintf(e->lang, sizeof e->lang, "%s", lang);
+			post(e);
+		} else {
+			free(q);
+		}
+	}
+	return NULL;
+}
+
+/* ---- tts and player threads ---- */
+
+struct line {
+	char *text;
+	char lang[8];
+	unsigned gen;
+	struct line *next;
+};
+
+static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tcv = PTHREAD_COND_INITIALIZER;
+static struct line *thead;
+static atomic_int tts_busy;     /* lines queued or being made */
+static atomic_llong first_audio; /* ms when the answer's first audio reached the speaker */
+
+static void
+tts_queue(const char *text, const char *lang)
+{
+	struct line *l = calloc(1, sizeof *l), **p;
+
+	if (!l)
+		return;
+	l->text = strdup(text);
+	snprintf(l->lang, sizeof l->lang, "%s", lang);
+	l->gen = fifo_gen(&play);
+	pthread_mutex_lock(&tmu);
+	for (p = &thead; *p; p = &(*p)->next)
+		;
+	*p = l;
+	tts_busy++;
+	pthread_cond_signal(&tcv);
+	pthread_mutex_unlock(&tmu);
+}
+
+static void
+tts_drop_all(void)
+{
+	pthread_mutex_lock(&tmu);
+	while (thead) {
+		struct line *l = thead;
+
+		thead = l->next;
+		free(l->text);
+		free(l);
+		tts_busy--;
+	}
+	pthread_mutex_unlock(&tmu);
+}
+
+struct put {
+	unsigned gen;
+};
+
+static int
+put_audio(const int16_t *pcm, size_t n, void *ud)
+{
+	struct put *p = ud;
+
+	return fifo_put(&play, pcm, n, p->gen) == n;
+}
+
+static void *
+tts_main(void *arg)
+{
+	char err[300];
+
+	while (!quit) {
+		struct line *l;
+		struct put p;
+
+		pthread_mutex_lock(&tmu);
+		while (!thead && !quit)
+			pthread_cond_wait(&tcv, &tmu);
+		l = thead;
+		if (l)
+			thead = l->next;
+		pthread_mutex_unlock(&tmu);
+		if (!l)
+			break;
+		p.gen = l->gen;
+		if (p.gen == fifo_gen(&play) &&
+		    tts_say(tts, l->text, l->lang, put_audio, &p, err, sizeof err) < 0)
+			logf_("speech: %s", err);
+		free(l->text);
+		free(l);
+		tts_busy--;
+		/* wakes the player, which reports when everything has been heard */
+		fifo_put(&play, NULL, 0, p.gen);
+	}
+	return NULL;
+}
+
+static atomic_int playing;
+
+static void *
+player_main(void *arg)
+{
+	int16_t buf[1024];
+	size_t chunk = (size_t)audio_out_rate(aout) / 50; /* 20 ms */
+	unsigned gen = fifo_gen(&play);
+
+	if (chunk > sizeof buf / sizeof buf[0])
+		chunk = sizeof buf / sizeof buf[0];
+	while (!quit) {
+		size_t n = fifo_get(&play, buf, chunk, 50);
+		unsigned g = fifo_gen(&play);
+
+		if (g != gen) {
+			/* a stop: what the device still holds is dropped too */
+			audio_out_flush(aout);
+			gen = g;
+		}
+		if (n) {
+			if (!first_audio)
+				first_audio = now_ms() + audio_out_latency(aout) / 1000;
+			playing = 1;
+			if (audio_out_write(aout, buf, n) < 0) {
+				struct ev *e = ev_new(EV_AUDIO_ERR);
+
+				if (e)
+					post(e);
+				break;
+			}
+			continue;
+		}
+		if (playing && !tts_busy && !fifo_len(&play)) {
+			struct ev *e;
+
+			audio_out_drain(aout);
+			if (fifo_len(&play) || tts_busy)
+				continue;
+			playing = 0;
+			e = ev_new(EV_PLAYED);
+			if (e)
+				post(e);
+		}
+	}
+	return NULL;
+}
+
+/* a short tone into the speaker queue: rising when listening starts, falling when it ends */
+static void
+earcon(int up)
+{
+	int rate = audio_out_rate(aout), n = rate * 9 / 100;
+	int16_t *s;
+	double f0 = up ? 660 : 880, f1 = up ? 990 : 550, ph = 0;
+
+	if (!cf.earcon || !n)
+		return;
+	s = malloc(sizeof(int16_t) * (size_t)n);
+	if (!s)
+		return;
+	for (int i = 0; i < n; i++) {
+		double x = (double)i / n, f = f0 + (f1 - f0) * x;
+		double env = sin(M_PI * x); /* no click at either end */
+
+		ph += 2 * M_PI * f / rate;
+		s[i] = (int16_t)(env * env * 0.18 * 32767 * sin(ph));
+	}
+	fifo_put(&play, s, (size_t)n, fifo_gen(&play));
+	fifo_put(&play, NULL, 0, fifo_gen(&play));
+	free(s);
+}
+
+/* ---- control socket and watchers ---- */
+
+static int ctl_fd = -1;
+static struct client {
+	int fd;
+	int watch;
+	char in[4096];
+	size_t len;
+} clients[MAX_CLIENTS];
+static char last_heard[1024], last_answer[2048], last_error[300];
+static char sock_path[256];
+
+static void
+client_send(struct client *c, cJSON *o)
+{
+	char *s = cJSON_PrintUnformatted(o);
+	size_t n;
+
+	if (!s)
+		return;
+	n = strlen(s);
+	s[n++] = '\n';
+	/* a watcher that does not read loses lines; it never blocks the voice */
+	if (send(c->fd, s, n, MSG_NOSIGNAL | MSG_DONTWAIT) < 0 && errno != EAGAIN) {
+		close(c->fd);
+		c->fd = -1;
+	}
+	free(s);
+}
+
+static cJSON *
+state_obj(const char *type)
+{
+	cJSON *o = cJSON_CreateObject();
+
+	cJSON_AddStringToObject(o, "type", type);
+	cJSON_AddStringToObject(o, "state", mode_names[mode]);
+	cJSON_AddStringToObject(o, "heard", last_heard);
+	cJSON_AddStringToObject(o, "answer", last_answer);
+	if (last_error[0])
+		cJSON_AddStringToObject(o, "error", last_error);
+	return o;
+}
+
+static void
+broadcast(void)
+{
+	cJSON *o = state_obj("state");
+
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		if (clients[i].fd >= 0 && clients[i].watch)
+			client_send(&clients[i], o);
+	cJSON_Delete(o);
+}
+
+static void
+set_mode(int m)
+{
+	if (mode != m) {
+		mode = m;
+		broadcast();
+	}
+}
+
+static int
+ctl_open(void)
+{
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	const char *r = getenv("XDG_RUNTIME_DIR");
+	int fd;
+
+	snprintf(sock_path, sizeof sock_path, "%s/ardai-voice.sock",
+		 r && *r ? r : "/tmp");
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+	unlink(sock_path);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 8) < 0) {
+		logf_("control socket %s: %s", sock_path, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	chmod(sock_path, 0600);
+	return fd;
+}
+
+static int
+same_user(int fd)
+{
+	struct ucred cr;
+	socklen_t len = sizeof cr;
+
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) < 0)
+		return 0;
+	return cr.uid == getuid();
+}
+
+/* ---- the conversation with ardaid ---- */
+
+static struct ardaic *ac;      /* the question being answered */
+static cJSON *ac_question;     /* the ask, kept for a retry next to a busy conversation */
+static long ac_req;
+static int ac_retried;
+static int answer_done = 1;    /* ardaid sent done, closed, or nothing was asked */
+static struct text_split split;
+static size_t spoken_chars;
+static int cut_note;           /* "the rest is on the screen" was said */
+static char q_lang[8];
+static struct {
+	long long t_end, t_asr_done, t_sent, t_first_text, t_first_queued;
+	long long asr_ms;
+	int by_oww;
+	const char *lane; /* "fast", "ardai", "fast+ardai" (handed over) */
+} tm;
+static unsigned q_gen;          /* the question being answered (fast lane pieces carry it) */
+
+static const char *
+say_lang(void)
+{
+	return q_lang[0] ? q_lang : cf.speak_lang;
+}
+
+static int
+en(void)
+{
+	return !strcmp(say_lang(), "en");
+}
+
+static void
+speak(const char *raw)
+{
+	char sp[2048];
+	const char *l = text_lang(raw, say_lang());
+
+	if (cf.max_spoken && spoken_chars > (size_t)cf.max_spoken) {
+		if (!cut_note) {
+			cut_note = 1;
+			tts_queue(en() ? "The rest is on the screen." : "Devamı ekranda.", say_lang());
+		}
+		return;
+	}
+	text_speakable(raw, l, sp, sizeof sp);
+	if (!*sp)
+		return;
+	spoken_chars += strlen(sp);
+	if (!tm.t_first_queued)
+		tm.t_first_queued = now_ms();
+	tts_queue(sp, l);
+	if (mode == M_THINK)
+		set_mode(M_SPEAK);
+}
+
+static void
+drain_sentences(int all)
+{
+	char s[2048];
+
+	while (text_split_next(&split, s, sizeof s))
+		speak(s);
+	if (all && text_split_flush(&split, s, sizeof s))
+		speak(s);
+}
+
+static void
+end_question(void)
+{
+	if (ac)
+		ardaic_close(ac);
+	ac = NULL;
+	ac_req = 0;
+}
+
+/* stops speaking now: what is queued, what is being made and what the device holds */
+static void
+hush(void)
+{
+	tts_drop_all();
+	fifo_clear(&play);
+}
+
+static void
+stop_all(const char *why)
+{
+	char err[200];
+
+	hush();
+	fast_gen++; /* the fast lane's answer, if one streams, is dropped */
+	if (ac && ac_req > 0 && !answer_done) {
+		cJSON *r = cJSON_CreateObject();
+
+		cJSON_AddStringToObject(r, "op", "stop");
+		cJSON_AddNumberToObject(r, "req", (double)ac_req);
+		cJSON_Delete(ardaic_call(cf.ardai_socket[0] ? cf.ardai_socket : NULL, r, 2000, err,
+					 sizeof err));
+	}
+	end_question();
+	answer_done = 1;
+	logf_("stopped (%s)", why);
+}
+
+static void
+on_ardai(cJSON *m, void *ud)
+{
+	const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(m, "type")) ?: "";
+	cJSON *d = cJSON_GetObjectItem(m, "data");
+	long req = (long)cJSON_GetNumberValue(cJSON_GetObjectItem(m, "req"));
+
+	if (!strcmp(type, "accepted")) {
+		ac_req = req;
+		return;
+	}
+	if (!strcmp(type, "busy") && !ac_retried && ac_question) {
+		/* a question runs in the current conversation: ask in a new one next to it */
+		cJSON *q = cJSON_Duplicate(ac_question, 1);
+
+		ac_retried = 1;
+		cJSON_DeleteItemFromObject(q, "conv");
+		cJSON_AddNumberToObject(q, "conv", 0);
+		if (ardaic_send(ac, q) == 0)
+			return;
+	}
+	if (!strcmp(type, "busy") || (!strcmp(type, "error") && (!req || req == ac_req))) {
+		const char *msg = cJSON_GetStringValue(cJSON_GetObjectItem(m, "msg"));
+
+		if (!msg && d)
+			msg = cJSON_GetStringValue(cJSON_GetObjectItem(d, "msg"));
+		snprintf(last_error, sizeof last_error, "%s", msg ? msg : type);
+		logf_("ardaid: %s", last_error);
+		drain_sentences(1);
+		speak(en() ? "Something went wrong; the details are on the screen."
+			   : "Bir sorun oldu, ayrıntısı ekranda.");
+		answer_done = 1;
+		end_question();
+		return;
+	}
+	if (ac_req && req && req != ac_req)
+		return;
+	if (!strcmp(type, "text")) {
+		const char *t = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "t")) : NULL;
+
+		if (!t)
+			return;
+		if (!tm.t_first_text)
+			tm.t_first_text = now_ms();
+		if (strlen(last_answer) + strlen(t) < sizeof last_answer)
+			strcat(last_answer, t);
+		text_split_feed(&split, t);
+		drain_sentences(0);
+	} else if (!strcmp(type, "approval")) {
+		const char *title = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "title")) : NULL;
+		char s[512];
+
+		/* approvals are never given by voice: they stay on the screen and the phone */
+		drain_sentences(1);
+		if (!title || !*title)
+			title = en() ? "a step" : "bir adım";
+		snprintf(s, sizeof s,
+			 en() ? "I need your approval for %s. It is on the screen."
+			      : "Onayını bekliyorum: %s. Ekrandan onaylayabilirsin.",
+			 title);
+		speak(s);
+	} else if (!strcmp(type, "done")) {
+		drain_sentences(1);
+		answer_done = 1;
+		end_question();
+	}
+}
+
+static const char *
+voice_note(int english)
+{
+	if (english)
+		return "[Voice: this question was spoken to ardai and the answer is read aloud. "
+		       "Answer in English in a few short spoken sentences, without markdown, lists, "
+		       "tables or code. Say what matters first.]\n";
+	return "[Ses: bu soru ardai'ye sesli soruldu ve cevap sesli okunacak. Türkçe, birkaç kısa "
+	       "konuşma cümlesiyle cevap ver; markdown, liste, tablo ya da kod yazma. Önemli olanı "
+	       "önce söyle.]\n";
+}
+
+static void ask_ardai(const char *question);
+
+static void
+ask(const char *question, const char *lang)
+{
+	snprintf(last_heard, sizeof last_heard, "%s", question);
+	last_answer[0] = 0;
+	last_error[0] = 0;
+	snprintf(q_lang, sizeof q_lang, "%s", !strcmp(lang, "en") ? "en" : "tr");
+	text_split_init(&split, q_lang);
+	spoken_chars = 0;
+	cut_note = 0;
+	answer_done = 0;
+	ac_retried = 0;
+	first_audio = 0;
+	tm.t_first_text = tm.t_first_queued = 0;
+	tm.t_sent = now_ms();
+	tm.lane = "ardai";
+	q_gen = ++fast_gen;
+	set_mode(M_THINK);
+	logf_("heard (%s): %s", q_lang, question);
+	if (no_ardai) {
+		/* --echo: the answer is what was heard */
+		tm.t_first_text = now_ms();
+		snprintf(last_answer, sizeof last_answer, "%s", question);
+		text_split_feed(&split, question);
+		drain_sentences(1);
+		answer_done = 1;
+		return;
+	}
+	if (fl) {
+		/* the fast lane answers or hands over (EV_FAST_END); it checks the model itself */
+		tm.lane = "fast";
+		fast_submit(question, q_lang, q_gen);
+		return;
+	}
+	ask_ardai(question);
+}
+
+static void
+ask_ardai(const char *question)
+{
+	char err[300], *full;
+	size_t n;
+	cJSON *q;
+
+	ac = ardaic_connect(cf.ardai_socket[0] ? cf.ardai_socket : NULL, err, sizeof err);
+	if (!ac) {
+		logf_("%s", err);
+		snprintf(last_error, sizeof last_error, "%s", err);
+		speak(en() ? "ardai is not running." : "ardai şu an çalışmıyor.");
+		answer_done = 1;
+		return;
+	}
+	n = strlen(question) + 600;
+	full = malloc(n);
+	if (!full) {
+		end_question();
+		answer_done = 1;
+		return;
+	}
+	snprintf(full, n, "%s%s", voice_note(en()), question);
+	q = cJSON_CreateObject();
+	cJSON_AddStringToObject(q, "op", "ask");
+	cJSON_AddStringToObject(q, "text", full);
+	free(full);
+	if (cf.new_conversation)
+		cJSON_AddNumberToObject(q, "conv", 0);
+	cJSON_Delete(ac_question);
+	ac_question = cJSON_Duplicate(q, 1);
+	if (ardaic_send(ac, q) < 0) {
+		end_question();
+		speak(en() ? "ardai is not running." : "ardai şu an çalışmıyor.");
+		answer_done = 1;
+	}
+}
+
+/* ---- records under data= ---- */
+
+static void
+mkdirs(const char *path)
+{
+	char p[CONF_PATH + 64];
+
+	snprintf(p, sizeof p, "%s", path);
+	for (char *s = p + 1; *s; s++)
+		if (*s == '/') {
+			*s = 0;
+			mkdir(p, 0700);
+			*s = '/';
+		}
+	mkdir(p, 0700);
+}
+
+/* a clip for retraining the wake word: false wakes are hard negatives, true ones positives */
+static void
+save_clip(const char *sub, const float *pcm, size_t n)
+{
+	char dir[CONF_PATH + 32], path[CONF_PATH + 96];
+	struct timespec ts;
+	struct tm lt;
+	int16_t *s;
+
+	if (!cf.keep_wake_clips || !n || bench)
+		return;
+	if (n > (size_t)RATE * 4)
+		n = (size_t)RATE * 4; /* the name is at the start */
+	snprintf(dir, sizeof dir, "%s/%s", cf.data, sub);
+	mkdirs(dir);
+	clock_gettime(CLOCK_REALTIME, &ts);
+	localtime_r(&ts.tv_sec, &lt);
+	snprintf(path, sizeof path, "%s/%04d%02d%02d-%02d%02d%02d-%03ld.wav", dir,
+		 lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec,
+		 ts.tv_nsec / 1000000);
+	s = malloc(sizeof(int16_t) * n);
+	if (!s)
+		return;
+	for (size_t i = 0; i < n; i++)
+		s[i] = (int16_t)(pcm[i] * 32767.0f);
+	if (wav_write(path, s, n, RATE) < 0)
+		logf_("cannot write %s: %s", path, strerror(errno));
+	free(s);
+}
+
+/* one line per answered turn: timings in ms (ardai-voice bench reads the same numbers) */
+static cJSON *
+timings(void)
+{
+	cJSON *o = cJSON_CreateObject();
+	long long fa = first_audio;
+
+	cJSON_AddStringToObject(o, "heard", last_heard);
+	cJSON_AddBoolToObject(o, "wake_word", tm.by_oww);
+	cJSON_AddStringToObject(o, "lane", tm.lane ? tm.lane : "");
+	cJSON_AddNumberToObject(o, "asr_ms", (double)tm.asr_ms);
+	if (tm.t_end) {
+		/* from the end of speech: */
+		cJSON_AddNumberToObject(o, "endpoint_ms", (double)cf.end_silence);
+		cJSON_AddNumberToObject(o, "to_text_ms", (double)(tm.t_asr_done - tm.t_end));
+		if (tm.t_first_text)
+			cJSON_AddNumberToObject(o, "to_first_word_ms",
+						(double)(tm.t_first_text - tm.t_end));
+		if (fa)
+			cJSON_AddNumberToObject(o, "to_first_audio_ms", (double)(fa - tm.t_end));
+	}
+	if (tm.t_first_text)
+		cJSON_AddNumberToObject(o, "ardai_first_word_ms",
+					(double)(tm.t_first_text - tm.t_sent));
+	if (fa && tm.t_first_queued)
+		cJSON_AddNumberToObject(o, "tts_first_audio_ms", (double)(fa - tm.t_first_queued));
+	return o;
+}
+
+static void
+log_turn(void)
+{
+	char path[CONF_PATH + 32];
+	cJSON *o;
+	char *s;
+	FILE *f;
+
+	if (!last_heard[0])
+		return;
+	o = timings();
+	{
+		time_t t = time(NULL);
+		char when[32];
+
+		strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S%z", localtime(&t));
+		cJSON_AddStringToObject(o, "ts", when);
+	}
+	s = cJSON_PrintUnformatted(o);
+	cJSON_Delete(o);
+	if (!s)
+		return;
+	if (bench) {
+		puts(s);
+		free(s);
+		return;
+	}
+	logf_("turn: %s", s);
+	mkdirs(cf.data);
+	snprintf(path, sizeof path, "%s/turns.jsonl", cf.data);
+	f = fopen(path, "a");
+	if (f) {
+		fprintf(f, "%s\n", s);
+		fclose(f);
+	}
+	free(s);
+}
+
+/* ---- events ---- */
+
+static void
+answer_finished(void)
+{
+	log_turn();
+	if (bench || input_ended) {
+		quit = 1;
+		return;
+	}
+	if (cf.followup)
+		followup_until = now_ms() + cf.followup;
+	set_mode(M_IDLE);
+}
+
+static void
+heard(struct ev *e)
+{
+	const char *text = e->text ? e->text : "";
+	const char *lang = e->lang[0] && strcmp(e->lang, "auto") ? e->lang : cf.language;
+	int off;
+
+	if (!strcmp(lang, "auto"))
+		lang = text_lang(text, cf.speak_lang);
+	if (e->kind == A_CHECK && e->pcm) {
+		/* the start of a long idle segment held the name: recognize all of it */
+		if (text_wake(text, cf.wake_words, cf.nwake_words) >= 0 || e->followup) {
+			set_mode(M_THINK);
+			asr_submit(e->pcm, e->n, A_TURN, 0, e->followup, e->t_end);
+			e->pcm = NULL;
+		}
+		return;
+	}
+	tm.t_end = e->t_end;
+	tm.asr_ms = e->t_asr;
+	tm.t_asr_done = now_ms();
+	tm.by_oww = e->by_oww;
+	off = text_wake(text, cf.wake_words, cf.nwake_words);
+	if (e->kind == A_CHECK && off < 0 && !e->followup)
+		return; /* idle speech without the name: not for ardai */
+	if (off < 0 && e->by_oww && cf.wake_confirm) {
+		/* the classifier fired, but Whisper did not hear the name: a false wake */
+		logf_("false wake (heard: %s)", text);
+		save_clip("false-wakes", e->pcm ? e->pcm : NULL, e->pcm ? e->n : 0);
+		set_mode(M_IDLE);
+		return;
+	}
+	if (off >= 0) {
+		if (e->by_oww)
+			save_clip("wake-heard", e->pcm, e->n);
+		text += off;
+	}
+	if (text_is_stop(text, cf.stop_words, cf.nstop_words)) {
+		stop_all("stop word");
+		earcon(0);
+		set_mode(M_IDLE);
+		return;
+	}
+	if (!*text) {
+		if (off >= 0) {
+			/* only the name: the question comes next */
+			earcon(1);
+			atomic_store(&listen_now, 1);
+			return;
+		}
+		set_mode(M_IDLE);
+		return;
+	}
+	ask(text, lang);
+}
+
+static void
+handle(struct ev *e)
+{
+	switch (e->type) {
+	case EV_WAKE:
+		if (!answer_done || tts_busy || playing)
+			stop_all("wake word");
+		earcon(1);
+		broadcast();
+		break;
+	case EV_BARGE:
+		stop_all("barge-in");
+		broadcast();
+		break;
+	case EV_SPEECH:
+		broadcast();
+		break;
+	case EV_TURN:
+		set_mode(M_THINK);
+		asr_submit(e->pcm, e->n, A_TURN, e->by_oww, 0, e->t_end);
+		e->pcm = NULL;
+		break;
+	case EV_SEGMENT:
+		if (mode == M_SPEAK && !e->followup && !asr_wake)
+			break;
+		asr_submit(e->pcm, e->n, e->followup ? A_TURN : A_CHECK, 0, e->followup, e->t_end);
+		e->pcm = NULL;
+		break;
+	case EV_TIMEOUT:
+		earcon(0);
+		set_mode(M_IDLE);
+		if (bench || input_ended)
+			quit = 1;
+		break;
+	case EV_ASR:
+		if (e->kind != A_TURN && mode != M_IDLE && mode != M_SPEAK)
+			break;
+		heard(e);
+		break;
+	case EV_PLAYED:
+		break;
+	case EV_FAST_TEXT:
+		if (e->gen != q_gen || answer_done)
+			break;
+		if (!tm.t_first_text)
+			tm.t_first_text = now_ms();
+		if (strlen(last_answer) + strlen(e->text) < sizeof last_answer)
+			strcat(last_answer, e->text);
+		text_split_feed(&split, e->text);
+		drain_sentences(0);
+		break;
+	case EV_FAST_END:
+		if (e->gen != q_gen || answer_done)
+			break;
+		if (e->kind == FAST_ANSWERED) {
+			drain_sentences(1);
+			answer_done = 1;
+		} else if (e->kind == FAST_HANDOFF || e->kind == FAST_UNAVAILABLE) {
+			if (e->kind == FAST_HANDOFF) {
+				/* something to say at once while ardai works on it */
+				speak(en() ? "Let me check." : "Bakıyorum.");
+				tm.lane = "fast+ardai";
+			} else {
+				tm.lane = "ardai";
+			}
+			last_answer[0] = 0;
+			text_split_init(&split, q_lang);
+			ask_ardai(e->text);
+		}
+		break;
+	case EV_AUDIO_ERR:
+		if (bench || (cf.input[0] && !strncmp(cf.input, "file", 4))) {
+			/* a file ran out: stop once what it started is over */
+			input_ended = 1;
+		} else {
+			logf_("audio device failed; exiting (systemd starts ardai-voiced again)");
+			quit = 1;
+		}
+		break;
+	}
+}
+
+/* ---- control socket ---- */
+
+static void
+ctl_line(struct client *c, const char *line)
+{
+	cJSON *j = cJSON_Parse(line), *o;
+	const char *op = j ? cJSON_GetStringValue(cJSON_GetObjectItem(j, "op")) : NULL;
+
+	if (!op) {
+		o = cJSON_CreateObject();
+		cJSON_AddStringToObject(o, "type", "error");
+		cJSON_AddStringToObject(o, "msg", "bad request");
+		client_send(c, o);
+		cJSON_Delete(o);
+		cJSON_Delete(j);
+		return;
+	}
+	if (!strcmp(op, "status")) {
+		o = state_obj("status");
+		cJSON_AddStringToObject(o, "asr", asr_name(asr));
+		cJSON_AddStringToObject(o, "tts", tts_name(tts));
+		cJSON_AddStringToObject(o, "wake", ww_on ? "openWakeWord" : asr_wake ? "asr"
+										   : "off");
+		cJSON_AddStringToObject(o, "input", cf.input[0] ? cf.input : "default");
+		cJSON_AddStringToObject(o, "output", cf.output[0] ? cf.output : "default");
+		cJSON_AddItemToObject(o, "last", timings());
+	} else if (!strcmp(op, "listen")) {
+		if (mode == M_MUTED)
+			set_mode(M_IDLE);
+		if (!answer_done || tts_busy || playing)
+			stop_all("listen");
+		earcon(1);
+		atomic_store(&listen_now, 1);
+		o = state_obj("ok");
+	} else if (!strcmp(op, "stop")) {
+		stop_all("asked");
+		if (mode != M_MUTED)
+			set_mode(M_IDLE);
+		o = state_obj("ok");
+	} else if (!strcmp(op, "say")) {
+		const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
+
+		if (t && *t) {
+			struct text_split sp;
+			char s[2048];
+
+			text_split_init(&sp, cf.speak_lang);
+			text_split_feed(&sp, t);
+			q_lang[0] = 0;
+			while (text_split_flush(&sp, s, sizeof s))
+				speak(s);
+		}
+		o = state_obj("ok");
+	} else if (!strcmp(op, "mute") || !strcmp(op, "unmute")) {
+		if (!strcmp(op, "mute")) {
+			stop_all("muted");
+			set_mode(M_MUTED);
+		} else if (mode == M_MUTED) {
+			set_mode(M_IDLE);
+		}
+		o = state_obj("ok");
+	} else if (!strcmp(op, "watch")) {
+		c->watch = 1;
+		o = state_obj("state");
+	} else {
+		o = cJSON_CreateObject();
+		cJSON_AddStringToObject(o, "type", "error");
+		cJSON_AddStringToObject(o, "msg", "unknown op");
+	}
+	client_send(c, o);
+	cJSON_Delete(o);
+	cJSON_Delete(j);
+}
+
+static void
+ctl_read(struct client *c)
+{
+	ssize_t r = recv(c->fd, c->in + c->len, sizeof c->in - 1 - c->len, MSG_DONTWAIT);
+	char *nl;
+
+	if (r <= 0) {
+		if (r == 0 || (errno != EAGAIN && errno != EINTR)) {
+			close(c->fd);
+			c->fd = -1;
+		}
+		return;
+	}
+	c->len += (size_t)r;
+	c->in[c->len] = 0;
+	while (c->fd >= 0 && (nl = strchr(c->in, '\n'))) {
+		*nl = 0;
+		ctl_line(c, c->in);
+		c->len -= (size_t)(nl + 1 - c->in);
+		memmove(c->in, nl + 1, c->len + 1);
+	}
+	if (c->len == sizeof c->in - 1) { /* a line too long: drop it */
+		c->len = 0;
+		c->in[0] = 0;
+	}
+}
+
+/* ---- start ---- */
+
+static void
+on_signal(int s)
+{
+	quit = 1;
+}
+
+static int
+load(char *err, size_t errlen)
+{
+	char p1[CONF_PATH], p2[CONF_PATH], p3[CONF_PATH];
+
+	conf_model_path(&cf, cf.vad_model, p1, sizeof p1);
+	vad = vad_open(p1, err, errlen);
+	if (!vad)
+		return -1;
+	if (cf.wake == WAKE_OWW || cf.wake == WAKE_AUTO) {
+		conf_model_path(&cf, cf.oww_melspec, p1, sizeof p1);
+		conf_model_path(&cf, cf.oww_embedding, p2, sizeof p2);
+		conf_model_path(&cf, cf.wake_model, p3, sizeof p3);
+		if (access(p3, R_OK) == 0) {
+			ww = oww_open(p1, p2, "cpu", err, errlen);
+			if (!ww || oww_add(ww, p3, err, errlen) < 0)
+				return -1;
+			ww_on = 1;
+		} else if (cf.wake == WAKE_OWW) {
+			snprintf(err, errlen, "wake=oww, but there is no wake word model at %s", p3);
+			return -1;
+		}
+	}
+	asr_wake = !ww_on && (cf.wake == WAKE_AUTO || cf.wake == WAKE_ASR);
+	asr = asr_open(&cf, err, errlen);
+	if (!asr)
+		return -1;
+	tts = tts_open(&cf, err, errlen);
+	if (!tts)
+		return -1;
+	ain = audio_in_open(cf.input, FRAME, err, errlen);
+	if (!ain)
+		return -1;
+	aout = audio_out_open(cf.output, tts_rate(tts), err, errlen);
+	if (!aout)
+		return -1;
+	return 0;
+}
+
+static void
+usage(void)
+{
+	fputs("usage: ardai-voiced [-c FILE] [--echo] [--bench IN.wav [--out OUT.wav]]\n"
+	      "  -c FILE      settings (default ~/.config/phyos/ardai-voice/voice.conf)\n"
+	      "  --echo       answer with what was heard (no ardaid): tests speech in and out\n"
+	      "  --bench WAV  one spoken question from a 16 kHz WAV, then print the timings\n"
+	      "  --out WAV    with --bench: write the answer audio here (default: no sound)\n",
+	      stderr);
+}
+
+int
+main(int argc, char **argv)
+{
+	static const struct option lo[] = {{"echo", no_argument, NULL, 'e'},
+					   {"bench", required_argument, NULL, 'b'},
+					   {"out", required_argument, NULL, 'o'},
+					   {"help", no_argument, NULL, 'h'},
+					   {NULL, 0, NULL, 0}};
+	const char *conf_path = NULL, *bench_in = NULL, *bench_out = NULL;
+	pthread_t th_proc, th_asr, th_tts, th_play, th_fast;
+	char err[600];
+	int o;
+
+	while ((o = getopt_long(argc, argv, "c:h", lo, NULL)) != -1) {
+		switch (o) {
+		case 'c':
+			conf_path = optarg;
+			break;
+		case 'e':
+			no_ardai = 1;
+			break;
+		case 'b':
+			bench = 1;
+			bench_in = optarg;
+			break;
+		case 'o':
+			bench_out = optarg;
+			break;
+		default:
+			usage();
+			return o == 'h' ? 0 : 2;
+		}
+	}
+	conf_defaults(&cf);
+	if (conf_load(&cf, conf_path, err, sizeof err) < 0) {
+		logf_("%s", err);
+		return 1;
+	}
+	if (bench) {
+		snprintf(cf.input, sizeof cf.input, "file+rt:%s", bench_in);
+		snprintf(cf.output, sizeof cf.output, "%s%s", bench_out ? "file:" : "null",
+			 bench_out ? bench_out : "");
+		cf.followup = 0;
+		cf.earcon = 0;
+	}
+	for (int i = 0; i < MAX_CLIENTS; i++)
+		clients[i].fd = -1;
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGPIPE, SIG_IGN);
+	if (load(err, sizeof err) < 0) {
+		logf_("%s", err);
+		return 1;
+	}
+	logf_("ready: wake %s, %s, %s", ww_on ? "openWakeWord" : asr_wake ? "by speech" : "off",
+	      asr_name(asr), tts_name(tts));
+	evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (fifo_init(&play, (size_t)tts_rate(tts) * 120) < 0 || evfd < 0) {
+		logf_("out of memory");
+		return 1;
+	}
+	if (bench)
+		atomic_store(&listen_now, 1); /* the file holds the question, no wake word needed */
+	else
+		ctl_fd = ctl_open();
+	fl = no_ardai ? NULL : fast_open(&cf);
+	pthread_create(&th_fast, NULL, fast_main, NULL);
+	pthread_create(&th_asr, NULL, asr_main, NULL);
+	pthread_create(&th_tts, NULL, tts_main, NULL);
+	pthread_create(&th_play, NULL, player_main, NULL);
+	pthread_create(&th_proc, NULL, proc_main, NULL);
+
+	while (!quit) {
+		struct pollfd pf[3 + MAX_CLIENTS];
+		int np = 0, cidx[MAX_CLIENTS], nc = 0;
+		struct ev *e;
+		uint64_t v;
+
+		pf[np++] = (struct pollfd){.fd = evfd, .events = POLLIN};
+		if (ctl_fd >= 0)
+			pf[np++] = (struct pollfd){.fd = ctl_fd, .events = POLLIN};
+		if (ac)
+			pf[np++] = (struct pollfd){.fd = ardaic_fd(ac), .events = POLLIN};
+		for (int i = 0; i < MAX_CLIENTS; i++)
+			if (clients[i].fd >= 0) {
+				cidx[nc++] = i;
+				pf[np++] = (struct pollfd){.fd = clients[i].fd, .events = POLLIN};
+			}
+		if (poll(pf, (nfds_t)np, 100) < 0 && errno != EINTR)
+			break;
+		if (read(evfd, &v, sizeof v) < 0) {
+			/* nothing posted */
+		}
+		while ((e = take_ev())) {
+			handle(e);
+			ev_free(e);
+		}
+		for (int i = 1; i < np; i++) {
+			if (!pf[i].revents)
+				continue;
+			if (pf[i].fd == ctl_fd) {
+				int fd = accept4(ctl_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+				int slot = -1;
+
+				for (int k = 0; k < MAX_CLIENTS && slot < 0 && fd >= 0; k++)
+					if (clients[k].fd < 0)
+						slot = k;
+				if (fd >= 0 && (slot < 0 || !same_user(fd))) {
+					close(fd);
+				} else if (fd >= 0) {
+					memset(&clients[slot], 0, sizeof clients[slot]);
+					clients[slot].fd = fd;
+				}
+			} else if (ac && pf[i].fd == ardaic_fd(ac)) {
+				if (ardaic_read(ac, on_ardai, NULL) < 0) {
+					/* ardaid closed: what was streamed is all there is */
+					drain_sentences(1);
+					answer_done = 1;
+					end_question();
+				}
+			} else {
+				for (int k = 0; k < nc; k++)
+					if (clients[cidx[k]].fd == pf[i].fd)
+						ctl_read(&clients[cidx[k]]);
+			}
+		}
+		/* the answer is over when ardaid is done and everything has been heard */
+		if (answer_done && (mode == M_THINK || mode == M_SPEAK) && !tts_busy && !playing &&
+		    !fifo_len(&play) && last_heard[0] && !ac) {
+			answer_finished();
+		}
+		if (input_ended && mode == M_IDLE && !tts_busy && !playing && !fifo_len(&play)) {
+			int jobs;
+
+			pthread_mutex_lock(&jmu);
+			jobs = jhead != NULL || asr_running;
+			pthread_mutex_unlock(&jmu);
+			if (!jobs)
+				quit = 1;
+		}
+	}
+	quit = 1;
+	fifo_close(&play);
+	pthread_mutex_lock(&jmu);
+	pthread_cond_broadcast(&jcv);
+	pthread_mutex_unlock(&jmu);
+	pthread_mutex_lock(&tmu);
+	pthread_cond_broadcast(&tcv);
+	pthread_mutex_unlock(&tmu);
+	pthread_mutex_lock(&fmu);
+	pthread_cond_broadcast(&fcv);
+	pthread_mutex_unlock(&fmu);
+	pthread_join(th_fast, NULL);
+	pthread_join(th_asr, NULL);
+	pthread_join(th_tts, NULL);
+	pthread_join(th_play, NULL);
+	audio_out_close(aout); /* a file: its header gets the final size */
+	/* the proc thread may sit in a blocking read of the microphone; it ends with the process */
+	if (ctl_fd >= 0)
+		unlink(sock_path);
+	return 0;
+}
