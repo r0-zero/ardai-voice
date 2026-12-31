@@ -1,0 +1,23 @@
+#!/bin/sh
+# ardai-voice-train: train the "ardai" wake word from this PC's audio (tools/wakeword/train.py).
+# Python comes from ARDAI_VOICE_PYTHON, else /data/opt/voice-train (the README's venv), else
+# python3. Arguments go to train.py (--help lists them). Stops ardai-voiced while it trains,
+# because training takes every CPU core, and starts it again after.
+set -u
+py=${ARDAI_VOICE_PYTHON:-}
+[ -z "$py" ] && [ -x /data/opt/voice-train/bin/python ] && py=/data/opt/voice-train/bin/python
+[ -z "$py" ] && py=python3
+script=${XDG_DATA_HOME:-$HOME/.local/share}/ardai-voice/train.py
+if [ ! -r "$script" ]; then
+	echo "ardai-voice-train: no $script (make install-scripts in the ardai-voice repo)" >&2
+	exit 1
+fi
+was_running=0
+if systemctl --user is-active --quiet ardai-voice 2>/dev/null; then
+	was_running=1
+	systemctl --user stop ardai-voice
+fi
+"$py" -I "$script" "$@"
+rc=$?
+[ $was_running = 1 ] && systemctl --user start ardai-voice
+exit $rc
