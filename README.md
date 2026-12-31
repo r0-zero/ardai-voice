@@ -162,7 +162,7 @@ Hedef: sen susunca bir saniyeden kısa sürede ilk ses. Her soru
 
 ```sh
 systemctl --user stop ardai-voice
-ardai-voice bench soru.wav cevap.wav
+ardai-voice bench /tmp/soru.wav /tmp/cevap.wav
 ```
 
 Ayar düğmeleri: `end_silence` (cümle sonu için beklenen sessizlik, varsayılan 480 ms),
@@ -180,6 +180,6 @@ JSON satırı olarak stdin'ine yazar (`{"text": "...", "lang": "tr"}`). Program 
 ```sh
 make test                                   # birim testleri; modeller varsa eğitim ile C akışının
                                             # aynı puanı verdiği ve uçtan uca test
-VOICE_MODELS=/data/models/voice VOICE_TEST_WAV=soru.wav VOICE_TEST_ASR=sherpa-onnx-whisper-turbo \
+VOICE_MODELS=/data/models/voice VOICE_TEST_WAV=/tmp/soru.wav VOICE_TEST_ASR=sherpa-onnx-whisper-turbo \
 	sh tests/test_e2e.sh                     # sahte ardaid ve sahte yerel modelle beş senaryo
 ```
