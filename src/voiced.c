@@ -1359,9 +1359,10 @@ heard(struct ev *e)
 		/* the name: the audio before the classifier fired (early confirm saved it) */
 		if (e->by_oww && e->by_oww != wake_ok)
 			save_clip("wake-heard", e->pcm, e->n < (size_t)WAKE_BACK ? e->n : (size_t)WAKE_BACK);
-		/* the early check missed the name and ardai talked on: stop it now */
-		if (early_confirm && e->by_oww && e->by_oww != wake_ok &&
-		    (!answer_done || tts_busy || playing))
+		/* the name while ardai talks: stop the old answer before the new question
+		 * (with Whisper as the wake word, or when the early check missed the name;
+		 * a confirmed classifier wake has stopped it already) */
+		if (!answer_done || tts_busy || playing)
 			stop_all("wake word");
 		text += off;
 	}
