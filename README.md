@@ -36,7 +36,7 @@ mikrofon → Silero VAD → uyandırma kelimesi → cümle sonu → Whisper → 
   onaylayabilirsin." der; onay her zamanki gibi ekrandan verilir.
 - Hızlı yoldaki model hiçbir araç kullanamaz, yalnızca konuşur.
 - Ses kaydı tutulmaz; yalnızca uyandırma kelimesi klipleri (en çok 4 saniye) eğitim için
-  `/data/ardai/voice/wake-heard` ve `false-wakes` altına kaydedilir. İstemezsen
+  `/data/ardai/voice/wake-heard`, `false-wakes` ve `wake-unsure` altına kaydedilir. İstemezsen
   `keep_wake_clips=0`.
 - Kontrol soketi (`$XDG_RUNTIME_DIR/ardai-voice.sock`) yalnızca senin kullanıcına açıktır.
 
@@ -209,6 +209,9 @@ ardai-voice-train 2>&1 | tee /tmp/ardai-wake-train.log   # make install-scripts 
 - Sonunda bir eşik önerir: `wake_threshold=` satırını voice.conf'a yaz.
 - ardai kullandıkça yanlış uyanmaları (`data/false-wakes`) ve doğru uyanmaları
   (`data/wake-heard`) saklar; arada bir yeniden eğitmek modeli sana alıştırır.
+- Arkasından soru gelmeyen, içinde konuşma olan uyanmalar `data/wake-unsure`'a gider ve eğitime
+  girmez (Whisper'ın kaçırdığı gerçek bir "ardai" olabilir): dinleyip `wake-heard`'e ya da
+  `false-wakes`'e taşı.
 - `ardai-voice-train` eğitim sürerken ardai-voice'u durdurur (eğitim bütün çekirdekleri
   kullanır), bitince yeniden başlatır.
 - Daha fazla olumsuz ses için `--negatives KLASÖR` (podcast, Common Voice Türkçe, video sesi).
