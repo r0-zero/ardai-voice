@@ -72,7 +72,7 @@ git clone git@github.com:r0-zero/ardai-voice.git && cd ardai-voice
 make                      # /data/opt altındakileri kendisi bulur; bulduklarını yazar
 make test
 sudo make install         # /usr/bin/{ardai-voiced,ardai-voice}, systemd user unit
-make install-scripts      # sudo'suz: ~/.local/bin/ardai-voice-models
+make install-scripts      # sudo'suz: ~/.local/bin/ardai-voice-{models,train}
 ardai-voice-models --piper  # /data/models/voice (~2 GB: Supertonic, Whisper turbo, Piper)
 ```
 
@@ -112,9 +112,7 @@ python -m venv /data/opt/voice-train
 /data/opt/voice-train/bin/pip install numpy onnx onnxruntime sherpa-onnx soundfile
 ardai-voice record ardai              # 50 klip: her klipte bir kez "ardai" de, sonra dur
 ardai-voice record -n 30 speech       # 30 klip: normal konuş, adı söyleme
-systemctl --user stop ardai-voice     # eğitim CPU'yu kullanır
-/data/opt/voice-train/bin/python tools/wakeword/train.py
-systemctl --user start ardai-voice
+ardai-voice-train 2>&1 | tee /tmp/ardai-wake-train.log   # make install-scripts kurar
 ```
 
 - Eğitim Supertonic'in 10 sesiyle ve Piper sesleriyle adı (ve "Arda", "arada", "aday" gibi
@@ -123,6 +121,8 @@ systemctl --user start ardai-voice
 - Sonunda bir eşik önerir: `wake_threshold=` satırını voice.conf'a yaz.
 - ardai kullandıkça yanlış uyanmaları (`data/false-wakes`) ve doğru uyanmaları
   (`data/wake-heard`) saklar; arada bir yeniden eğitmek modeli sana alıştırır.
+- `ardai-voice-train` eğitim sürerken ardai-voice'u durdurur (eğitim bütün çekirdekleri
+  kullanır), bitince yeniden başlatır.
 - Daha fazla olumsuz ses için `--negatives KLASÖR` (podcast, Common Voice Türkçe, video sesi).
 
 ## Hoparlörden geri gelen ses

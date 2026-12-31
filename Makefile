@@ -70,6 +70,8 @@ install: all
 # no root needed: ~/.local/bin
 install-scripts:
 	install -Dm755 scripts/ardai-voice-models $(HOME)/.local/bin/ardai-voice-models
+	install -Dm755 scripts/ardai-voice-train $(HOME)/.local/bin/ardai-voice-train
+	install -Dm644 tools/wakeword/train.py $(HOME)/.local/share/ardai-voice/train.py
 
 clean:
 	rm -f src/*.o ardai-voiced ardai-voice
