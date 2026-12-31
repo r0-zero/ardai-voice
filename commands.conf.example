@@ -1,0 +1,32 @@
+# ~/.config/phyos/ardai-voice/commands.conf: your own spoken commands.
+# These lines come before the built-in ones (ardai-voice status counts both), so a line
+# here overrides a built-in phrase; "phrase = -" turns one off. After a change:
+# ardai-voice reload.
+#
+# phrase | other spelling = action
+#
+# Slots in a phrase:  {n} a number ("üç", "on dört", "14", "fourteen")
+#                     {key} a key chord ("kontrol shift te" -> ctrl+shift+t)
+#                     {w} one word         {text} the rest (last only)
+# Actions:
+#   mode wake|command|dictate     pdwm CMD key=value ...       spawn COMMAND
+#   app NAME (a .desktop entry)   key CHORD ...                type TEXT
+#   click left|right|middle|double                             scroll up|down|left|right N
+#   say TEXT                      ardai TEXT (asks ardaid)
+#
+# Matching is on the whole utterance, folded (lower case, punctuation dropped), so
+# "Anybetter'ı aç." matches "anybetter'ı aç".
+
+# programs ("app" finds the .desktop entry; "spawn" runs a command line)
+anybetter'ı aç | open anybetter = app anybetter
+htop aç = spawn st -e htop
+
+# ardai does the rest
+son build hatası | last build error = ardai son build hatasını göster
+
+# a phrase you never want
+#kapat = -
+
+[dictation]
+# phrases that only mean something while you dictate
+imzamı yaz = type Arda

@@ -1,7 +1,8 @@
 #!/bin/sh
 # ardai-voice-models: download the models ardai-voiced uses into one folder.
 #
-#   ardai-voice-models                 VAD, wake word features, Supertonic 3, whisper.cpp turbo
+#   ardai-voice-models                 VAD, wake word features, Supertonic 3, whisper.cpp turbo,
+#                                      the speaker model (the speaker gate)
 #   ardai-voice-models --piper         also the Turkish Piper voices (tts=piper, more training voices)
 #   ardai-voice-models --sherpa-whisper  also Whisper turbo for sherpa-onnx (asr=sherpa, no whisper.cpp)
 #   ardai-voice-models --no-whisper-cpp  skip the whisper.cpp model
@@ -72,6 +73,10 @@ fetch "$OWW/embedding_model.onnx" openwakeword/embedding_model.onnx \
 	70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f
 unpack "$SHERPA/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2" \
 	sherpa-onnx-supertonic-3-tts-int8-2026-05-11
+# the speaker gate: WeSpeaker CAM++ trained on VoxCeleb (many languages), 29 MB
+fetch "$SHERPA/speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx" \
+	wespeaker_en_voxceleb_CAM++.onnx \
+	00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833
 
 if [ $whisper_cpp = 1 ]; then
 	fetch "$GGML/ggml-large-v3-turbo.bin" ggml-large-v3-turbo.bin

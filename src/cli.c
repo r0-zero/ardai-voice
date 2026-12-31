@@ -39,7 +39,14 @@ usage(void)
 	      "                      NAME ardai: say the name once per clip; NAME speech:\n"
 	      "                      talk normally (negatives for training)\n"
 	      "  bench WAV [OUT.wav] one spoken question from a 16 kHz WAV through ardai, then\n"
-	      "                      the timings (stop ardai-voiced first if it uses the GPU)\n",
+	      "                      the timings (stop ardai-voiced first if it uses the GPU)\n"
+	      "  mode wake|command|dictate\n"
+	      "                      wake: the name first; command: short commands without the\n"
+	      "                      name; dictate: everything said is typed\n"
+	      "  do TEXT             run TEXT as a spoken command (commands.conf), for keys\n"
+	      "  reload              read commands.conf and the speaker profile again\n"
+	      "  enroll              build your voice profile from your clips under DATA\n"
+	      "                      (wake-heard, recordings/speech, enroll): the speaker gate\n",
 	      stderr);
 }
 
@@ -120,8 +127,9 @@ read_line(int fd, int timeout_ms)
 	}
 }
 
+/* one request with an optional string member, one answer (timeout in ms) */
 static cJSON *
-call(const char *op, const char *text)
+call_kv(const char *op, const char *key, const char *val, int timeout_ms)
 {
 	int fd = connect_daemon();
 	cJSON *o, *ans = NULL;
@@ -131,9 +139,9 @@ call(const char *op, const char *text)
 		return NULL;
 	o = cJSON_CreateObject();
 	cJSON_AddStringToObject(o, "op", op);
-	if (text)
-		cJSON_AddStringToObject(o, "text", text);
-	if (send_op(fd, o) == 0 && (l = read_line(fd, 5000))) {
+	if (key && val)
+		cJSON_AddStringToObject(o, key, val);
+	if (send_op(fd, o) == 0 && (l = read_line(fd, timeout_ms))) {
 		ans = cJSON_Parse(l);
 		free(l);
 	}
@@ -141,6 +149,12 @@ call(const char *op, const char *text)
 	if (!ans)
 		fprintf(stderr, "ardai-voice: no answer from ardai-voiced\n");
 	return ans;
+}
+
+static cJSON *
+call(const char *op, const char *text)
+{
+	return call_kv(op, "text", text, 5000);
 }
 
 static const char *
@@ -158,9 +172,12 @@ cmd_status(void)
 
 	if (!a)
 		return 1;
-	printf("state:  %s\nwake:   %s\nasr:    %s\ntts:    %s\ninput:  %s\noutput: %s\n",
-	       str(a, "state"), str(a, "wake"), str(a, "asr"), str(a, "tts"), str(a, "input"),
-	       str(a, "output"));
+	printf("state:  %s\nmode:   %s\nwake:   %s\nasr:    %s\ntts:    %s\ninput:  %s\n"
+	       "output: %s\nspeaker gate: %s (threshold %.2f)\ncommands: %d (%s)\n",
+	       str(a, "state"), str(a, "voice_mode"), str(a, "wake"), str(a, "asr"), str(a, "tts"),
+	       str(a, "input"), str(a, "output"), str(a, "speaker_gate"),
+	       cJSON_GetNumberValue(cJSON_GetObjectItem(a, "speaker_threshold")),
+	       (int)cJSON_GetNumberValue(cJSON_GetObjectItem(a, "commands")), str(a, "commands_file"));
 	if (*str(a, "heard"))
 		printf("heard:  %s\n", str(a, "heard"));
 	if (*str(a, "error"))
@@ -189,8 +206,12 @@ cmd_simple(const char *op, const char *text)
 }
 
 static const char *
-bar_icon(const char *state)
+bar_icon(const char *state, const char *vm)
 {
+	if (!strcmp(state, "idle") && !strcmp(vm, "command"))
+		return "\xef\x84\xb0 komut";
+	if (!strcmp(state, "idle") && !strcmp(vm, "dictate"))
+		return "\xef\x84\xb0 yazı";
 	if (!strcmp(state, "listening"))
 		return "\xef\x84\xb0 dinliyor"; /*  */
 	if (!strcmp(state, "thinking"))
@@ -220,7 +241,7 @@ cmd_watch(int bar)
 
 		if (j) {
 			if (bar)
-				printf("%s\n", bar_icon(str(j, "state")));
+				printf("%s\n", bar_icon(str(j, "state"), str(j, "voice_mode")));
 			else
 				printf("%s\n", l);
 			fflush(stdout);
@@ -378,6 +399,36 @@ main(int argc, char **argv)
 			strncat(text, argv[i], sizeof text - strlen(text) - 1);
 		}
 		return cmd_simple("say", text);
+	}
+	if (!strcmp(cmd, "mode") && argc == 3) {
+		cJSON *a = call_kv("mode", "mode", argv[2], 5000);
+		int rc = a && strcmp(str(a, "type"), "error") ? 0 : 1;
+
+		if (a && rc)
+			fprintf(stderr, "ardai-voice: %s\n", str(a, "msg"));
+		cJSON_Delete(a);
+		return rc;
+	}
+	if ((!strcmp(cmd, "do")) && argc > 2) {
+		char text[2048] = "";
+
+		for (int i = 2; i < argc; i++) {
+			if (i > 2)
+				strncat(text, " ", sizeof text - strlen(text) - 1);
+			strncat(text, argv[i], sizeof text - strlen(text) - 1);
+		}
+		return cmd_simple("do", text);
+	}
+	if (!strcmp(cmd, "reload"))
+		return cmd_simple("reload", NULL);
+	if (!strcmp(cmd, "enroll")) {
+		cJSON *a = call_kv("enroll", NULL, NULL, 300000);
+		int rc = a && strcmp(str(a, "type"), "error") ? 0 : 1;
+
+		if (a)
+			fprintf(rc ? stderr : stdout, "%s\n", str(a, "msg"));
+		cJSON_Delete(a);
+		return rc;
 	}
 	if (!strcmp(cmd, "watch"))
 		return cmd_watch(0);

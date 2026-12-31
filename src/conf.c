@@ -68,6 +68,14 @@ conf_defaults(struct conf *c)
 	c->earcon = 1;
 	c->max_spoken = 1200;
 	S(c->speak_lang, "tr");
+
+	c->start_mode = 0; /* VMODE_WAKE */
+	c->command_idle = 0;
+	c->command_earcon = 1;
+	c->speaker_gate = GATE_AUTO;
+	S(c->speaker_model, "wespeaker_en_voxceleb_CAM++.onnx");
+	S(c->speaker_provider, "cpu");
+	c->speaker_threshold = 0.55f;
 }
 
 const char *
@@ -231,6 +239,12 @@ set(struct conf *c, const char *k, const char *v)
 	TEXTKEY(fast_model)
 	NUMKEY(fast_max_tokens, 16, 4096)
 	NUMKEY(max_spoken, 0, 100000)
+	PATHKEY(commands)
+	NUMKEY(command_idle, 0, 1440)
+	PATHKEY(speaker_model)
+	PATHKEY(speaker_profile)
+	TEXTKEY(speaker_provider)
+	NUMKEY(speaker_threshold, 0.05, 0.99)
 #undef PATHKEY
 #undef TEXTKEY
 #undef NUMKEY
@@ -262,6 +276,18 @@ set(struct conf *c, const char *k, const char *v)
 		return boolean(v, &c->fast);
 	if (!strcmp(k, "earcon"))
 		return boolean(v, &c->earcon);
+	if (!strcmp(k, "command_earcon"))
+		return boolean(v, &c->command_earcon);
+	if (!strcmp(k, "speaker_gate")) {
+		static const char *const gate_names[] = {"auto", "on", "off", NULL};
+
+		return pick(v, gate_names, &c->speaker_gate);
+	}
+	if (!strcmp(k, "start_mode")) {
+		static const char *const start_names[] = {"wake", "command", NULL};
+
+		return pick(v, start_names, &c->start_mode);
+	}
 	if (!strcmp(k, "wake_words")) {
 		c->nwake_words = words(v, c->wake_words, CONF_MAX_WORDS);
 		return c->nwake_words ? 0 : -1;

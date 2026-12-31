@@ -96,3 +96,24 @@
 #max_spoken=1200
 # language of ardai's own lines when the question's language is unclear
 #speak_lang=tr
+
+# ---- hands-free: commands and dictation ----
+# The command grammar is in commands.conf next to this file (commands.conf.example).
+# wake: the name first (ardai, tag üç); command: start in command mode (tag üç, no name)
+#start_mode=wake
+# minutes without a command before command or dictation mode goes back to wake; 0: never
+#command_idle=0
+# a short tick after each command
+#command_earcon=1
+#commands=
+
+# ---- speaker gate: only your voice is obeyed ----
+# auto: on once your profile exists (ardai-voice enroll); on: always (no profile: nothing
+# passes); off. Questions, commands and dictation all pass through it.
+#speaker_gate=auto
+#speaker_model=wespeaker_en_voxceleb_CAM++.onnx
+#speaker_provider=cpu
+# default DATA/speaker/owner.emb (numbers only, no audio)
+#speaker_profile=
+# cosine to your profile; ardai-voice enroll suggests one, turns.jsonl logs "speaker"
+#speaker_threshold=0.55
