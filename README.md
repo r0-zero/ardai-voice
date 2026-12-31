@@ -10,9 +10,10 @@ mikrofon → Silero VAD → uyandırma kelimesi → cümle sonu → Whisper → 
 ```
 
 - **Uyandırma kelimesi:** openWakeWord'ün iki sabit modeli üstünde "ardai" için eğitilen küçük
-  bir sınıflandırıcı (`tools/wakeword/train.py`, C'de `src/oww.c`). Model tetiklenince Whisper'ın
-  da adı duyması gerekir (`wake_confirm=1`), "Arda" demek ardai'yi uyandırmaz. Model yoksa
-  Whisper her konuşmanın ilk 3 saniyesinde adı arar (`wake=asr`).
+  bir sınıflandırıcı (`tools/wakeword/train.py`, C'de `src/oww.c`). Model tetiklenince Whisper
+  adı GPU'da hemen bir kez daha dinler; ardai ancak o da duyarsa bip çalar ya da konuşmasını
+  keser (`wake_confirm=auto`). Yanlış uyanma fark edilmez, "Arda" demek ardai'yi uyandırmaz.
+  Model yoksa Whisper her konuşmanın ilk 3 saniyesinde adı arar (`wake=asr`).
 - **Konuşma tanıma:** whisper.cpp (CUDA) ile Whisper large-v3-turbo; whisper.cpp yoksa
   sherpa-onnx ile aynı model CPU'da.
 - **Konuşma sentezi:** Supertonic 3 (Türkçe ve İngilizce tek modelde, 10 ses) ya da Piper.

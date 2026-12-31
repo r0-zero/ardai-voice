@@ -119,7 +119,8 @@ conf_parse(void)
 			 "tts=piper\n"
 			 "language=auto\n"
 			 "fast=no\n"
-			 "barge_in=vad\n");
+			 "barge_in=vad\n"
+			 "wake_confirm=early\n");
 	conf_defaults(&c);
 	CHECK(conf_load(&c, path, err, sizeof err) == 0);
 	CHECK(c.wake == WAKE_ASR);
@@ -130,6 +131,11 @@ conf_parse(void)
 	CHECK(c.tts == TTS_PIPER && c.barge == BARGE_VAD);
 	CHECK_STR(c.language, "auto");
 	CHECK(!c.fast && !c.fast_url[0]);
+	CHECK(c.wake_confirm == CONFIRM_EARLY);
+	path = write_tmp("wake_confirm=0\n");
+	conf_defaults(&c);
+	CHECK(c.wake_confirm == CONFIRM_AUTO);
+	CHECK(conf_load(&c, path, err, sizeof err) == 0 && c.wake_confirm == CONFIRM_OFF);
 	unlink(path);
 }
 

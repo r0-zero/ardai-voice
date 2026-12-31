@@ -36,8 +36,10 @@
 #wake_threshold=0.5
 # while ardai is speaking (its own voice reaches the mic)
 #wake_threshold_speaking=0.8
-# after the model fires, Whisper must hear the name too
-#wake_confirm=1
+# after the model fires, Whisper must hear the name too. early: Whisper checks the name
+# at once, before ardai beeps or stops talking, so a false wake goes unnoticed (on a GPU it
+# takes a moment); late: Whisper finds it in the whole question; off; auto: early on a GPU
+#wake_confirm=auto
 # keep 4 s clips of wakes (data/wake-heard) and false wakes (data/false-wakes) for training
 #keep_wake_clips=1
 # what Whisper writes for the name; "arda" (a person's name) is left out on purpose

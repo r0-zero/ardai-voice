@@ -9,6 +9,7 @@
 #include "text.h"
 
 #ifdef HAVE_WHISPER
+#include <ggml-backend.h>
 #include <whisper.h>
 #endif
 #ifdef HAVE_SHERPA
@@ -18,6 +19,7 @@
 struct asr {
 	int engine; /* ASR_WHISPERCPP / ASR_SHERPA */
 	int threads;
+	int gpu;
 	char name[CONF_PATH + 64];
 #ifdef HAVE_WHISPER
 	struct whisper_context *w;
@@ -93,9 +95,11 @@ asr_open(const struct conf *c, char *err, size_t errlen)
 			free(a);
 			return NULL;
 		}
+		/* use_gpu is only a wish: a whisper.cpp built without CUDA runs on the CPU */
+		a->gpu = c->whisper_gpu &&
+			 ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != NULL;
 		snprintf(a->name, sizeof a->name, "whisper.cpp %s%s",
-			 strrchr(path, '/') ? strrchr(path, '/') + 1 : path,
-			 c->whisper_gpu ? " (gpu)" : "");
+			 strrchr(path, '/') ? strrchr(path, '/') + 1 : path, a->gpu ? " (gpu)" : " (cpu)");
 		return a;
 #else
 		snprintf(err, errlen, "asr=whispercpp, but ardai-voice was built without whisper.cpp");
@@ -106,6 +110,7 @@ asr_open(const struct conf *c, char *err, size_t errlen)
 #ifdef HAVE_SHERPA
 	conf_model_path(c, c->sherpa_asr, a->sdir, sizeof a->sdir);
 	snprintf(a->provider, sizeof a->provider, "%s", c->asr_provider);
+	a->gpu = !strcmp(a->provider, "cuda");
 	snprintf(a->name, sizeof a->name, "sherpa-onnx %s (%s)",
 		 strrchr(a->sdir, '/') ? strrchr(a->sdir, '/') + 1 : a->sdir, a->provider);
 	/* the recognizer for the configured language now, others when first asked */
@@ -148,6 +153,12 @@ const char *
 asr_name(const struct asr *a)
 {
 	return a->name;
+}
+
+int
+asr_on_gpu(const struct asr *a)
+{
+	return a->gpu;
 }
 
 /* the starts of the words of s, at most max */
@@ -382,6 +393,9 @@ asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const char 
 		if (!r)
 			return -1;
 		s = SherpaOnnxCreateOfflineStream(r);
+		/* sherpa-onnx stops a decode at 6 tokens a second against loops; Turkish words
+		 * take several tokens each, so fast speech was cut. asr_drop_repeats guards loops */
+		SherpaOnnxOfflineStreamSetOption(s, "max_tokens_per_second", "20");
 		SherpaOnnxAcceptWaveformOffline(s, 16000, pcm, (int32_t)n);
 		SherpaOnnxDecodeOfflineStream(r, s);
 		res = SherpaOnnxGetOfflineStreamResult(s);

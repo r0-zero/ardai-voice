@@ -28,7 +28,7 @@ conf_defaults(struct conf *c)
 	S(c->oww_embedding, "openwakeword/embedding_model.onnx");
 	c->wake_threshold = 0.5f;
 	c->wake_threshold_speaking = 0.8f;
-	c->wake_confirm = 1;
+	c->wake_confirm = CONFIRM_AUTO;
 	c->keep_wake_clips = 1;
 	/* what ASR writes for the name; "arda" (a person's name) on purpose is not here */
 	const char *ww[] = {"ardai", "ardaı", "arday", "ardaay", "ar dai", "ard ai", "arda i",
@@ -242,8 +242,16 @@ set(struct conf *c, const char *k, const char *v)
 		return pick(v, tts_names, &c->tts);
 	if (!strcmp(k, "barge_in"))
 		return pick(v, barge_names, &c->barge);
-	if (!strcmp(k, "wake_confirm"))
-		return boolean(v, &c->wake_confirm);
+	if (!strcmp(k, "wake_confirm")) {
+		static const char *const confirm_names[] = {"off", "late", "early", "auto", NULL};
+		int b;
+
+		if (boolean(v, &b) == 0) { /* 0 / 1 of older settings */
+			c->wake_confirm = b ? CONFIRM_AUTO : CONFIRM_OFF;
+			return 0;
+		}
+		return pick(v, confirm_names, &c->wake_confirm);
+	}
 	if (!strcmp(k, "keep_wake_clips"))
 		return boolean(v, &c->keep_wake_clips);
 	if (!strcmp(k, "whisper_gpu"))

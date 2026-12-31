@@ -26,7 +26,7 @@ comma := ,
 RPATH = -Wl$(comma)--disable-new-dtags -Wl$(comma)-rpath$(comma)$(SHERPA)/lib \
 	$(if $(HAVE_WHISPER),-Wl$(comma)-rpath$(comma)$(WHISPER)/lib)
 LIBS = -L$(SHERPA)/lib -lsherpa-onnx-c-api -lonnxruntime \
-       $(if $(HAVE_WHISPER),-L$(WHISPER)/lib -lwhisper) \
+       $(if $(HAVE_WHISPER),-L$(WHISPER)/lib -lwhisper -lggml -lggml-base) \
        $(if $(HAVE_ESPEAK),$(shell pkg-config --libs espeak-ng)) \
        $(shell pkg-config --libs libcjson libpulse-simple libcurl) -lm -pthread $(RPATH) $(LDFLAGS)
 

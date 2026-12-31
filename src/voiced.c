@@ -69,14 +69,16 @@ enum ev_type {
 	EV_AUDIO_ERR,
 };
 
-enum asr_kind { A_TURN, A_CHECK, A_SEGMENT };
+/* A_WAKE: the name the classifier fired on, checked before ardai reacts (early confirm) */
+enum asr_kind { A_TURN, A_CHECK, A_SEGMENT, A_WAKE };
 
 struct ev {
 	enum ev_type type;
 	float *pcm;
 	size_t n;
 	int kind;          /* EV_ASR: enum asr_kind */
-	int by_oww;        /* EV_TURN, EV_ASR: the turn began with the wake word classifier */
+	int by_oww;        /* EV_WAKE, EV_TURN, EV_ASR: 0, or the number of the classifier's wake
+			      the turn began with (1, 2, ...) */
 	int followup;      /* EV_SEGMENT, EV_ASR: heard in the follow-up window (no name needed) */
 	long long t_end;   /* ms when the speech ended (for latency) */
 	long long t_asr;   /* EV_ASR: ms the recognition took */
@@ -93,6 +95,9 @@ static struct vad *vad;
 static struct oww *ww;
 static int ww_on;               /* a wake word classifier is loaded */
 static int asr_wake;            /* wake by ASR on short speech */
+static int early_confirm;       /* Whisper checks the name before ardai reacts to a wake */
+static atomic_int wake_seq;     /* the number of the classifier's last wake */
+static int wake_ok;             /* main thread: the last wake Whisper confirmed early */
 static struct asr *asr;
 static struct tts *tts;
 static struct audio_in *ain;
@@ -310,12 +315,15 @@ proc_main(void *arg)
 					float thr = m == M_IDLE ? cf.wake_threshold
 								: cf.wake_threshold_speaking;
 					if (oww_score(ww, 0) >= thr) {
-						struct ev *e = ev_new(EV_WAKE);
+						struct ev *e = early_confirm ? NULL : ev_new(EV_WAKE);
 
 						oww_reset(ww);
 						listening = 1;
-						by_oww = 1;
+						by_oww = atomic_fetch_add(&wake_seq, 1) + 1;
 						listen_from = hist_pos - WAKE_BACK;
+						if (early_confirm) /* the name, for Whisper */
+							post_audio(EV_WAKE, listen_from, by_oww, 0,
+								   now_ms());
 						turn_begin(&t, &lp);
 						/* still speaking: "ardai, ..." in one breath */
 						if (prob >= cf.vad_on) {
@@ -503,8 +511,10 @@ asr_main(void *arg)
 		if (!asr) {
 			text[0] = 0;
 			lang[0] = 0;
-		} else if (asr_run(asr, j->pcm, j->kind == A_CHECK ? j->n_check : j->n, cf.language, cf.asr_prompt, text, sizeof text, lang,
-			    sizeof lang, err, sizeof err) < 0) {
+		} else if (asr_run(asr, j->pcm, j->kind == A_CHECK ? j->n_check : j->n, cf.language,
+				   /* the prompt holds "ardai": it would make "Arda" look like it */
+				   j->kind == A_WAKE || j->kind == A_CHECK ? NULL : cf.asr_prompt,
+				   text, sizeof text, lang, sizeof lang, err, sizeof err) < 0) {
 			logf_("speech recognition: %s", err);
 			text[0] = 0;
 		}
@@ -1279,6 +1289,23 @@ answer_finished(void)
 	set_mode(M_IDLE);
 }
 
+/* the name was said: stop talking and listen */
+static void
+wake_go(void)
+{
+	if (!answer_done || tts_busy || playing)
+		stop_all("wake word");
+	earcon(1);
+	broadcast();
+}
+
+/* back to what ardai did before a false wake */
+static void
+wake_undo(void)
+{
+	set_mode(!answer_done || tts_busy || playing ? M_SPEAK : M_IDLE);
+}
+
 static void
 heard(struct ev *e)
 {
@@ -1288,6 +1315,22 @@ heard(struct ev *e)
 
 	if (!strcmp(lang, "auto"))
 		lang = text_lang(text, cf.speak_lang);
+	if (e->kind == A_WAKE) {
+		/*
+		 * Whisper is sure of a name it hears, not of one it misses: alone, a short
+		 * name is often written as another word. So a miss stays quiet (no beep, ardai
+		 * goes on talking) and the whole question decides, as with wake_confirm=late.
+		 */
+		if (text_wake(text, cf.wake_words, cf.nwake_words) >= 0) {
+			wake_ok = e->by_oww;
+			logf_("wake confirmed in %lld ms", e->t_asr);
+			save_clip("wake-heard", e->pcm, e->n);
+			wake_go();
+		} else {
+			logf_("wake not confirmed yet (Whisper: %s), the question decides", text);
+		}
+		return;
+	}
 	if (e->kind == A_CHECK && e->pcm) {
 		/* the start of a long idle segment held the name: recognize all of it */
 		if (text_wake(text, cf.wake_words, cf.nwake_words) >= 0 || e->followup) {
@@ -1305,16 +1348,21 @@ heard(struct ev *e)
 	tm.wake = e->by_oww ? "model" : off >= 0 ? "name" : e->followup ? "followup" : "key";
 	if (e->kind == A_CHECK && off < 0 && !e->followup)
 		return; /* idle speech without the name: not for ardai */
-	if (off < 0 && e->by_oww && cf.wake_confirm) {
+	if (off < 0 && e->by_oww && cf.wake_confirm != CONFIRM_OFF && e->by_oww != wake_ok) {
 		/* the classifier fired, but Whisper did not hear the name: a false wake */
 		logf_("false wake (heard: %s)", text);
 		save_clip("false-wakes", e->pcm ? e->pcm : NULL, e->pcm ? e->n : 0);
-		set_mode(M_IDLE);
+		wake_undo(); /* with the early check, ardai may still be talking */
 		return;
 	}
 	if (off >= 0) {
-		if (e->by_oww)
-			save_clip("wake-heard", e->pcm, e->n);
+		/* the name: the audio before the classifier fired (early confirm saved it) */
+		if (e->by_oww && e->by_oww != wake_ok)
+			save_clip("wake-heard", e->pcm, e->n < (size_t)WAKE_BACK ? e->n : (size_t)WAKE_BACK);
+		/* the early check missed the name and ardai talked on: stop it now */
+		if (early_confirm && e->by_oww && e->by_oww != wake_ok &&
+		    (!answer_done || tts_busy || playing))
+			stop_all("wake word");
 		text += off;
 	}
 	if (text_is_stop(text, cf.stop_words, cf.nstop_words)) {
@@ -1341,10 +1389,14 @@ handle(struct ev *e)
 {
 	switch (e->type) {
 	case EV_WAKE:
-		if (!answer_done || tts_busy || playing)
-			stop_all("wake word");
-		earcon(1);
-		broadcast();
+		if (early_confirm && e->pcm) {
+			/* ardai keeps talking until Whisper has heard the name */
+			asr_submit(e->pcm, e->n, A_WAKE, e->by_oww, 0, e->t_end);
+			e->pcm = NULL;
+			broadcast();
+			break;
+		}
+		wake_go();
 		break;
 	case EV_BARGE:
 		stop_all("barge-in");
@@ -1371,7 +1423,7 @@ handle(struct ev *e)
 			quit = 1;
 		break;
 	case EV_ASR:
-		if (e->kind != A_TURN && mode != M_IDLE && mode != M_SPEAK)
+		if (e->kind != A_TURN && e->kind != A_WAKE && mode != M_IDLE && mode != M_SPEAK)
 			break;
 		heard(e);
 		break;
@@ -1561,6 +1613,8 @@ load(char *err, size_t errlen)
 	asr = asr_open(&cf, err, errlen);
 	if (!asr)
 		return -1;
+	early_confirm = ww_on && (cf.wake_confirm == CONFIRM_EARLY ||
+				  (cf.wake_confirm == CONFIRM_AUTO && asr_on_gpu(asr)));
 	tts = tts_open(&cf, err, errlen);
 	if (!tts)
 		return -1;

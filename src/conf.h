@@ -13,9 +13,17 @@
 
 enum wake_mode {
 	WAKE_AUTO, /* the trained classifier if wake_model= exists, else asr */
-	WAKE_OWW,  /* openWakeWord classifier, then (wake_confirm=asr) the final ASR checks */
+	WAKE_OWW,  /* openWakeWord classifier, then (wake_confirm) Whisper checks the name */
 	WAKE_ASR,  /* no classifier: short speech that starts with the wake word, heard by ASR */
 	WAKE_OFF,  /* only push to talk (ardai-voice listen) */
+};
+
+enum wake_confirm {
+	CONFIRM_OFF,   /* the classifier alone decides */
+	CONFIRM_LATE,  /* Whisper must find the name in the whole question */
+	CONFIRM_EARLY, /* Whisper checks the name the moment the classifier fires, before ardai
+			  beeps or stops talking: a false wake is not heard at all (needs a GPU) */
+	CONFIRM_AUTO,  /* early when Whisper runs on the GPU, else late */
 };
 
 enum asr_engine {
@@ -59,7 +67,7 @@ struct conf {
 	char oww_embedding[CONF_PATH];
 	float wake_threshold;
 	float wake_threshold_speaking;   /* stricter while ardai talks (speaker echo) */
-	int wake_confirm;                /* 1: the ASR must hear the wake word too */
+	int wake_confirm;                /* enum wake_confirm */
 	int keep_wake_clips;             /* 1: save heard and false wakes under data= (retraining) */
 	char wake_words[CONF_MAX_WORDS][64]; /* spellings ASR may give for the name */
 	int nwake_words;
