@@ -1,0 +1,96 @@
+# ~/.config/phyos/ardai-voice/voice.conf
+# Every line is optional: the values shown are the defaults. Relative model paths are
+# under models=. Lines start with # or ; to be comments.
+
+# ---- sound ----
+# PulseAudio / PipeWire source and sink names (pactl list short sources), or "default".
+# file:PATH reads a WAV, file+rt:PATH reads it at real-time speed, null discards.
+#input=default
+#output=default
+
+# ---- folders ----
+#models=/data/models/voice
+#data=/data/ardai/voice
+
+# ---- voice activity (Silero VAD) ----
+#vad_model=silero_vad.onnx
+#vad_on=0.5
+#vad_off=0.35
+# ms of silence that end a question
+#end_silence=480
+# ms: the longest question
+#max_turn=20000
+# ms to wait for a question after the name, then give up
+#listen_wait=6000
+# ms after an answer in which a new question needs no name (0: always say the name)
+#followup=6000
+
+# ---- wake word ----
+# auto: the trained model if wake_model exists, else Whisper listens for the name
+# oww: only the trained model; asr: only Whisper; off: only "ardai-voice listen" (keybinding)
+#wake=auto
+#wake_model=/data/ardai/voice/wakeword/ardai.onnx
+#oww_melspec=openwakeword/melspectrogram.onnx
+#oww_embedding=openwakeword/embedding_model.onnx
+# train.py prints the threshold to use here
+#wake_threshold=0.5
+# while ardai is speaking (its own voice reaches the mic)
+#wake_threshold_speaking=0.8
+# after the model fires, Whisper must hear the name too
+#wake_confirm=1
+# keep 4 s clips of wakes (data/wake-heard) and false wakes (data/false-wakes) for training
+#keep_wake_clips=1
+# what Whisper writes for the name; "arda" (a person's name) is left out on purpose
+#wake_words=ardai, ardaı, arday, ardaay, ar dai, ard ai, arda i, ardaii
+#stop_words=dur, sus, kes, yeter, tamam, stop, durdur, sessiz ol
+
+# ---- speech recognition ----
+# auto: whisper.cpp if built in and whisper_model exists, else sherpa-onnx Whisper
+#asr=auto
+#whisper_model=ggml-large-v3-turbo.bin
+#whisper_gpu=1
+#sherpa_asr=sherpa-onnx-whisper-turbo
+# cpu or cuda (sherpa-onnx built with CUDA)
+#asr_provider=cpu
+# tr, en or auto
+#language=tr
+# words Whisper should spell right
+#asr_prompt=ardai, phyOS, pdwm, pdwmbar, physettings, Claude, commit, branch
+#asr_threads=4
+# minutes without a question before Whisper leaves the GPU (only with the wake word model;
+# when Whisper is the wake word it stays loaded); 0: always loaded
+#asr_unload_after=10
+
+# ---- speech ----
+# supertonic: Supertonic 3 (Turkish and English in one model); piper: Piper voices
+# (needs espeak-ng); command: a program of yours (see README); none: no voice
+#tts=supertonic
+#tts_model=sherpa-onnx-supertonic-3-tts-int8-2026-05-11
+#tts_voice_tr=vits-piper-tr_TR-dfki-medium
+#tts_voice_en=vits-piper-en_US-lessac-medium
+#tts_provider=cpu
+# Supertonic voice 0-9
+#tts_sid=0
+#tts_speed=1.05
+#tts_steps=5
+#tts_threads=2
+#tts_command=
+
+# ---- answers ----
+# fast lane: a local model (ardai-llm) answers chat questions without tools; anything
+# that needs the PC goes to ardaid
+#fast=1
+#fast_url=http://127.0.0.1:8080
+#fast_model=
+#fast_max_tokens=220
+#ardai_socket=
+# 1: every spoken question starts a new ardai conversation
+#new_conversation=0
+# wake: the name stops ardai while it speaks; vad: any speech does (headphones only);
+# off: only "ardai-voice stop"
+#barge_in=wake
+#earcon=1
+# characters of an answer to read aloud; the rest stays on screen
+#max_spoken=1200
+# language of ardai's own lines when the question's language is unclear
+#speak_lang=tr

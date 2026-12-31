@@ -1,0 +1,14 @@
+[Unit]
+Description=ardai voice: wake word, local speech in and out
+Documentation=https://github.com/r0-zero/ardai-voice
+After=pipewire-pulse.service pulseaudio.service ardai.service
+Wants=ardai.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ardai-voiced
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

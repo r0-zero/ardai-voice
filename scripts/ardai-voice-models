@@ -1,0 +1,88 @@
+#!/bin/sh
+# ardai-voice-models: download the models ardai-voiced uses into one folder.
+#
+#   ardai-voice-models                 VAD, wake word features, Supertonic 3, whisper.cpp turbo
+#   ardai-voice-models --piper         also the Turkish Piper voices (tts=piper, more training voices)
+#   ardai-voice-models --sherpa-whisper  also Whisper turbo for sherpa-onnx (asr=sherpa, no whisper.cpp)
+#   ardai-voice-models --no-whisper-cpp  skip the whisper.cpp model
+#   ardai-voice-models --dir DIR       another folder (default /data/models/voice)
+#
+# Files that are already there are left alone. Nothing is sent anywhere: this only downloads.
+set -eu
+
+dir=${ARDAI_VOICE_MODELS:-/data/models/voice}
+piper=0
+sherpa_whisper=0
+whisper_cpp=1
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--dir) dir=$2; shift ;;
+	--piper) piper=1 ;;
+	--sherpa-whisper) sherpa_whisper=1 ;;
+	--no-whisper-cpp) whisper_cpp=0 ;;
+	-h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "ardai-voice-models: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+SHERPA=https://github.com/k2-fsa/sherpa-onnx/releases/download
+OWW=https://github.com/dscripka/openWakeWord/releases/download/v0.5.1
+GGML=https://huggingface.co/ggerganov/whisper.cpp/resolve/main
+
+mkdir -p "$dir/openwakeword"
+cd "$dir"
+
+# fetch URL FILE [SHA256]
+fetch() {
+	if [ -s "$2" ]; then
+		echo "have  $2"
+		return 0
+	fi
+	echo "get   $2"
+	curl -fL --retry 3 --progress-bar -o "$2.part" "$1"
+	if [ -n "${3:-}" ]; then
+		echo "$3  $2.part" | sha256sum -c --quiet - || {
+			echo "ardai-voice-models: $2: checksum does not match, not kept" >&2
+			rm -f "$2.part"
+			exit 1
+		}
+	fi
+	mv "$2.part" "$2"
+}
+
+# unpack URL DIR: a sherpa-onnx .tar.bz2 that unpacks into DIR
+unpack() {
+	if [ -d "$2" ]; then
+		echo "have  $2/"
+		return 0
+	fi
+	fetch "$1" "$2.tar.bz2"
+	echo "unpack $2"
+	tar -xjf "$2.tar.bz2"
+	rm -f "$2.tar.bz2"
+}
+
+fetch "$SHERPA/asr-models/silero_vad.onnx" silero_vad.onnx \
+	9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
+fetch "$OWW/melspectrogram.onnx" openwakeword/melspectrogram.onnx \
+	ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f
+fetch "$OWW/embedding_model.onnx" openwakeword/embedding_model.onnx \
+	70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f
+unpack "$SHERPA/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2" \
+	sherpa-onnx-supertonic-3-tts-int8-2026-05-11
+
+if [ $whisper_cpp = 1 ]; then
+	fetch "$GGML/ggml-large-v3-turbo.bin" ggml-large-v3-turbo.bin
+fi
+if [ $sherpa_whisper = 1 ]; then
+	unpack "$SHERPA/asr-models/sherpa-onnx-whisper-turbo.tar.bz2" sherpa-onnx-whisper-turbo
+fi
+if [ $piper = 1 ]; then
+	for v in tr_TR-dfki-medium tr_TR-fahrettin-medium; do
+		unpack "$SHERPA/tts-models/vits-piper-$v.tar.bz2" "vits-piper-$v"
+	done
+fi
+
+echo "models are in $dir"
