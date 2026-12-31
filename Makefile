@@ -28,10 +28,11 @@ RPATH = -Wl$(comma)--disable-new-dtags -Wl$(comma)-rpath$(comma)$(SHERPA)/lib \
 LIBS = -L$(SHERPA)/lib -lsherpa-onnx-c-api -lonnxruntime \
        $(if $(HAVE_WHISPER),-L$(WHISPER)/lib -lwhisper -lggml -lggml-base) \
        $(if $(HAVE_ESPEAK),$(shell pkg-config --libs espeak-ng)) \
-       $(shell pkg-config --libs libcjson libpulse-simple libcurl) -lm -pthread $(RPATH) $(LDFLAGS)
+       $(shell pkg-config --libs libcjson libpulse-simple libcurl) -lm -ldl -pthread $(RPATH) $(LDFLAGS)
 
 CORE = src/fast.o src/conf.o src/wav.o src/audio.o src/ort.o src/vad.o src/oww.o src/turn.o \
-       src/text.o src/asr.o src/tts.o src/fifo.o src/ardaic.o
+       src/text.o src/asr.o src/tts.o src/fifo.o src/ardaic.o src/cmd.o src/act.o src/xin.o \
+       src/spk.o
 
 TESTS = $(patsubst tests/%.c,tests/bin/%,$(wildcard tests/test_*.c))
 
@@ -57,8 +58,14 @@ tests/bin/oww_score: tests/oww_score.c $(CORE)
 	@mkdir -p tests/bin
 	$(CC) $(CFLAGS) $(XCFLAGS) $(DEFS) $(INC) -Itests -o $@ $< $(CORE) $(LIBS)
 
-test: $(TESTS) tests/bin/oww_score ardai-voiced
+# XTEST against a private Xvfb (tests/test_xin.sh); libX11 only for the check itself
+tests/bin/xin_check: tests/xin_check.c src/xin.c src/xin.h tests/t.h
+	@mkdir -p tests/bin
+	$(CC) $(CFLAGS) $(XCFLAGS) -Isrc -Itests -o $@ tests/xin_check.c src/xin.c -lX11 -ldl
+
+test: $(TESTS) tests/bin/oww_score tests/bin/xin_check ardai-voiced
 	@set -e; for t in $(TESTS); do $$t; done
+	@sh tests/test_xin.sh
 	@sh tests/test_models.sh
 	@echo "all tests passed"
 

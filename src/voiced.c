@@ -30,19 +30,24 @@
 #include <unistd.h>
 
 #include <cjson/cJSON.h>
+#include <dirent.h>
 
+#include "act.h"
 #include "ardaic.h"
 #include "asr.h"
 #include "audio.h"
 #include "conf.h"
+#include "cmd.h"
 #include "fast.h"
 #include "fifo.h"
 #include "oww.h"
+#include "spk.h"
 #include "text.h"
 #include "tts.h"
 #include "turn.h"
 #include "vad.h"
 #include "wav.h"
+#include "xin.h"
 
 #define RATE 16000
 #define FRAME VAD_FRAME               /* 32 ms */
@@ -84,6 +89,7 @@ struct ev {
 	long long t_asr;   /* EV_ASR: ms the recognition took */
 	char *text;        /* EV_ASR, EV_FAST_TEXT, EV_FAST_END: the question */
 	unsigned gen;      /* EV_FAST_*: the question it belongs to */
+	float spk;         /* EV_ASR, A_TURN: cosine to the owner's voice; < -1 not measured */
 	char lang[8];
 	struct ev *next;
 };
@@ -113,6 +119,19 @@ static struct ev *evhead, *evtail;
 static int no_ardai;            /* --echo: answer with what was heard (tests, bench) */
 static int bench;               /* --bench: one turn, then print timings and exit */
 static int input_ended;         /* a file input ran out */
+
+/* hands-free: how ardai-voice listens (act.h enum vmode), the command grammar */
+static atomic_int vmode = VMODE_WAKE;
+static struct cmds cmds;
+static long long last_cmd_ms;   /* main thread: the last command or dictated text */
+static long long last_typed_ms; /* main thread: dictation, for the space between pieces */
+
+/* the speaker gate (spk.h): the model and the owner's profile, under spkmu */
+static pthread_mutex_t spkmu = PTHREAD_MUTEX_INITIALIZER;
+static struct spk *spk;
+static float *owner;
+static int owner_dim, owner_clips;
+static atomic_int gate_on;      /* turns are measured, and only the owner's pass */
 
 static long long
 now_ms(void)
@@ -365,7 +384,9 @@ proc_main(void *arg)
 		}
 		/* idle speech: the name by ASR, or a follow-up question without it */
 		{
-			int fu = now_ms() < followup_until;
+			/* command and dictation modes need no name, but never while ardai talks:
+			   its own voice must not become a command */
+			int fu = now_ms() < followup_until || (vmode != VMODE_WAKE && m == M_IDLE);
 
 			if ((asr_wake || fu) && (m == M_IDLE || (asr_wake && m == M_SPEAK))) {
 				enum turn_event te = turn_feed(&idle_t, prob);
@@ -520,6 +541,23 @@ asr_main(void *arg)
 		}
 		e = ev_new(EV_ASR);
 		if (e) {
+			e->spk = -2;
+			if (gate_on && text[0] &&
+			    (j->kind == A_TURN ||
+			     (j->kind == A_CHECK && j->n_check >= j->n &&
+			      text_wake(text, cf.wake_words, cf.nwake_words) >= 0))) {
+				pthread_mutex_lock(&spkmu);
+				if (spk && owner) {
+					float *v = malloc(sizeof(float) * (size_t)owner_dim);
+
+					e->spk = -1.5f; /* too short or failed: does not pass */
+					if (v && spk_dim(spk) == owner_dim &&
+					    spk_embed(spk, j->pcm, j->n, v) == 0)
+						e->spk = spk_cos(v, owner, owner_dim);
+					free(v);
+				}
+				pthread_mutex_unlock(&spkmu);
+			}
 			e->kind = j->kind;
 			e->by_oww = j->by_oww;
 			e->t_end = j->t_end;
@@ -791,6 +829,30 @@ earcon(int up)
 	free(s);
 }
 
+/* a short tick: a command ran */
+static void
+tick(void)
+{
+	int rate = audio_out_rate(aout), n = rate * 4 / 100;
+	int16_t *s;
+	double ph = 0;
+
+	if (!cf.earcon || !cf.command_earcon || !n)
+		return;
+	s = malloc(sizeof(int16_t) * (size_t)n);
+	if (!s)
+		return;
+	for (int i = 0; i < n; i++) {
+		double x = (double)i / n, env = sin(M_PI * x);
+
+		ph += 2 * M_PI * 1320 / rate;
+		s[i] = (int16_t)(env * env * 0.14 * 32767 * sin(ph));
+	}
+	fifo_put(&play, s, (size_t)n, fifo_gen(&play));
+	fifo_put(&play, NULL, 0, fifo_gen(&play));
+	free(s);
+}
+
 /* ---- control socket and watchers ---- */
 
 static int ctl_fd = -1;
@@ -828,6 +890,7 @@ state_obj(const char *type)
 
 	cJSON_AddStringToObject(o, "type", type);
 	cJSON_AddStringToObject(o, "state", mode_names[mode]);
+	cJSON_AddStringToObject(o, "voice_mode", vmode_name(vmode));
 	cJSON_AddStringToObject(o, "heard", last_heard);
 	cJSON_AddStringToObject(o, "answer", last_answer);
 	if (last_error[0])
@@ -908,7 +971,8 @@ static struct {
 	long long asr_ms;
 	int by_oww;
 	const char *wake; /* "model", "name" (Whisper heard it), "followup", "key" (listen) */
-	const char *lane; /* "fast", "ardai", "fast+ardai" (handed over) */
+	const char *lane; /* "fast", "ardai", "fast+ardai" (handed over), "command", "dictation" */
+	float spk;        /* the speaker gate's cosine, < -1 not measured */
 } tm;
 static unsigned q_gen;          /* the question being answered (fast lane pieces carry it) */
 
@@ -1085,10 +1149,11 @@ voice_note(int english)
 
 static void ask_ardai(const char *question);
 
+/* what a new turn starts from: heard is what goes into the log (not dictated text) */
 static void
-ask(const char *question, const char *lang)
+begin_turn(const char *heard, const char *lang, const char *lane)
 {
-	snprintf(last_heard, sizeof last_heard, "%s", question);
+	snprintf(last_heard, sizeof last_heard, "%s", heard);
 	last_answer[0] = 0;
 	last_error[0] = 0;
 	snprintf(q_lang, sizeof q_lang, "%s", !strcmp(lang, "en") ? "en" : "tr");
@@ -1100,9 +1165,15 @@ ask(const char *question, const char *lang)
 	first_audio = 0;
 	tm.t_first_text = tm.t_first_queued = 0;
 	tm.t_sent = now_ms();
-	tm.lane = "ardai";
+	tm.lane = lane;
 	q_gen = ++fast_gen;
 	set_mode(M_THINK);
+}
+
+static void
+ask(const char *question, const char *lang)
+{
+	begin_turn(question, lang, "ardai");
 	logf_("heard (%s): %s", q_lang, question);
 	if (no_ardai) {
 		/* --echo: the answer is what was heard */
@@ -1218,6 +1289,8 @@ timings(void)
 	cJSON_AddStringToObject(o, "wake", tm.wake ? tm.wake : "");
 	cJSON_AddStringToObject(o, "lane", tm.lane ? tm.lane : "");
 	cJSON_AddNumberToObject(o, "asr_ms", (double)tm.asr_ms);
+	if (tm.spk >= -1)
+		cJSON_AddNumberToObject(o, "speaker", (double)((int)(tm.spk * 1000)) / 1000);
 	if (tm.t_end) {
 		/* from the end of speech: */
 		cJSON_AddNumberToObject(o, "endpoint_ms", (double)cf.end_silence);
@@ -1306,6 +1379,252 @@ wake_undo(void)
 	set_mode(!answer_done || tts_busy || playing ? M_SPEAK : M_IDLE);
 }
 
+
+/* ---- hands-free: modes, commands, dictation, the speaker gate ---- */
+
+static void
+set_vmode(int m, int announce)
+{
+	static const char *const tr[] = {"Uyku modu.", "Komut modu.", "Yazı modu."};
+	static const char *const enn[] = {"Sleep mode.", "Command mode.", "Dictation mode."};
+
+	last_cmd_ms = now_ms();
+	last_typed_ms = 0;
+	if (vmode == m)
+		return;
+	vmode = m;
+	logf_("voice mode: %s", vmode_name(m));
+	if (announce)
+		speak(en() ? enn[m] : tr[m]);
+	broadcast();
+}
+
+/* a line of commands.conf matched what was said: run it (the turn ends here) */
+static void
+run_command(const char *line, const char *heard, const char *lang)
+{
+	struct act a;
+	char err[300];
+
+	begin_turn(heard, lang, "command");
+	last_cmd_ms = now_ms();
+	logf_("command (%s): %s -> %s", q_lang, heard, line);
+	if (act_parse(line, &a) < 0) {
+		logf_("not an action: %s (commands.conf)", line);
+		snprintf(last_error, sizeof last_error, "bad action: %s", line);
+		speak(en() ? "That command's action is wrong." : "Bu komutun eylemi hatalı.");
+		answer_done = 1;
+		return;
+	}
+	switch (a.kind) {
+	case ACT_MODE:
+		set_vmode(a.mode, 1);
+		break;
+	case ACT_SAY:
+		speak(a.arg);
+		break;
+	case ACT_ASK:
+		ask(a.arg, lang);
+		return;
+	default:
+		if (act_run(&a, err, sizeof err) < 0) {
+			snprintf(last_error, sizeof last_error, "%s", err);
+			logf_("command failed: %s", err);
+			speak(err);
+		} else {
+			tick();
+		}
+	}
+	answer_done = 1;
+}
+
+/*
+ * Dictation: what was said is typed into the focused window, unless it is one of the
+ * dictation phrases (cmd.c [dictation]). The text never reaches a model and is never
+ * written to the log: it may be a password.
+ */
+static void
+dictate(const char *text, const char *lang)
+{
+	char line[CMD_ACT], buf[4200], err[300];
+	const char *t = text;
+	size_t o = 0;
+
+	if (cmds_match(&cmds, text, 1, line, sizeof line)) {
+		run_command(line, text, lang);
+		return;
+	}
+	while (*t == ' ')
+		t++;
+	if (!*t) {
+		wake_undo();
+		return;
+	}
+	begin_turn("[dictation]", lang, "dictation");
+	if (last_typed_ms && now_ms() - last_typed_ms < 60000 && !strchr(".,;:!?)", *t))
+		buf[o++] = ' ';
+	snprintf(buf + o, sizeof buf - o, "%s", t);
+	o = strlen(buf);
+	while (o && buf[o - 1] == ' ')
+		buf[--o] = 0;
+	if (xin_text(buf, err, sizeof err) < 0) {
+		snprintf(last_error, sizeof last_error, "%s", err);
+		logf_("dictation: %s", err);
+		speak(err);
+	} else {
+		logf_("dictated %zu bytes", o);
+	}
+	last_typed_ms = last_cmd_ms = now_ms();
+	answer_done = 1;
+}
+
+static void
+profile_path(char *out, size_t n)
+{
+	if (cf.speaker_profile[0])
+		snprintf(out, n, "%s", cf.speaker_profile);
+	else
+		snprintf(out, n, "%s/speaker/owner.emb", cf.data);
+}
+
+/* (re)reads the model and the owner's profile; gate_on follows speaker_gate= */
+static void
+gate_setup(void)
+{
+	char mp[CONF_PATH], pp[CONF_PATH + 32], err[600];
+	int have = 0;
+
+	if (cf.speaker_gate == GATE_OFF) {
+		gate_on = 0;
+		return;
+	}
+	conf_model_path(&cf, cf.speaker_model, mp, sizeof mp);
+	profile_path(pp, sizeof pp);
+	pthread_mutex_lock(&spkmu);
+	if (!spk && access(mp, R_OK) == 0 && !(spk = spk_open(mp, cf.speaker_provider, 1, err, sizeof err)))
+		logf_("speaker gate: %s", err);
+	free(owner);
+	owner = NULL;
+	if (access(pp, R_OK) == 0 && spk_load(pp, &owner, &owner_dim, err, sizeof err) < 0)
+		logf_("speaker gate: %s", err);
+	if (owner && spk && spk_dim(spk) != owner_dim) {
+		logf_("speaker gate: %s was made with another model; run ardai-voice enroll", pp);
+		free(owner);
+		owner = NULL;
+	}
+	have = owner && spk;
+	pthread_mutex_unlock(&spkmu);
+	gate_on = cf.speaker_gate == GATE_ON || have;
+	if (gate_on && !have)
+		logf_("speaker gate: on, but %s; nothing will pass (ardai-voice enroll)",
+		      spk ? "there is no profile yet" : "the model is missing (ardai-voice-models)");
+	else
+		logf_("speaker gate: %s", gate_on ? "on" : "off (no profile: ardai-voice enroll)");
+}
+
+/* the owner's profile from their own clips under data=; a line for the caller in msg */
+static int
+enroll(char *msg, size_t n)
+{
+	static const char *const subs[] = {"wake-heard", "recordings/speech", "recordings/ardai",
+					   "enroll", NULL};
+	char mp[CONF_PATH], pp[CONF_PATH + 32], err[600];
+	float *vecs = NULL, *mean = NULL, st[2] = {0, 0};
+	int dim, nv = 0, cap = 0, kept, rc = -1;
+
+	conf_model_path(&cf, cf.speaker_model, mp, sizeof mp);
+	pthread_mutex_lock(&spkmu);
+	if (!spk && !(spk = spk_open(mp, cf.speaker_provider, 1, err, sizeof err))) {
+		pthread_mutex_unlock(&spkmu);
+		snprintf(msg, n, "%s", err);
+		return -1;
+	}
+	dim = spk_dim(spk);
+	for (int i = 0; subs[i] && nv < 600; i++) {
+		char dir[CONF_PATH + 64];
+		DIR *d;
+		struct dirent *de;
+
+		snprintf(dir, sizeof dir, "%s/%s", cf.data, subs[i]);
+		if (!(d = opendir(dir)))
+			continue;
+		while ((de = readdir(d)) && nv < 600) {
+			char path[CONF_PATH + 400];
+			struct wav w;
+			size_t l = strlen(de->d_name);
+			float *pcm;
+
+			if (l < 5 || strcmp(de->d_name + l - 4, ".wav"))
+				continue;
+			snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+			if (wav_read(path, &w, err, sizeof err) < 0)
+				continue;
+			if (w.rate != RATE || w.n < RATE / 2) {
+				wav_free(&w);
+				continue;
+			}
+			if (nv == cap) {
+				float *nvp = realloc(vecs, sizeof(float) * (size_t)dim * (size_t)(cap = cap ? cap * 2 : 64));
+
+				if (!nvp) {
+					wav_free(&w);
+					break;
+				}
+				vecs = nvp;
+			}
+			pcm = malloc(sizeof(float) * w.n);
+			if (pcm) {
+				for (size_t k = 0; k < w.n; k++)
+					pcm[k] = w.pcm[k] / 32768.0f;
+				if (spk_embed(spk, pcm, w.n, vecs + (size_t)nv * dim) == 0)
+					nv++;
+				free(pcm);
+			}
+			wav_free(&w);
+		}
+		closedir(d);
+	}
+	pthread_mutex_unlock(&spkmu);
+	mean = malloc(sizeof(float) * (size_t)dim);
+	kept = mean ? spk_profile(vecs, nv, dim, 0.35f, mean, st) : -1;
+	if (kept < 0) {
+		snprintf(msg, n, "%d usable clips under %s; at least 3 of your own voice are needed "
+			 "(ardai-voice record -n 20 speech)", nv, cf.data);
+		goto out;
+	}
+	profile_path(pp, sizeof pp);
+	{
+		char dir[CONF_PATH + 32], *sl;
+
+		snprintf(dir, sizeof dir, "%s", pp);
+		if ((sl = strrchr(dir, '/'))) {
+			*sl = 0;
+			mkdirs(dir);
+		}
+	}
+	if (spk_save(pp, mean, dim, kept) < 0) {
+		snprintf(msg, n, "cannot write %s: %s", pp, strerror(errno));
+		goto out;
+	}
+	owner_clips = kept;
+	gate_setup();
+	{
+		/* a threshold a little under the weakest of the owner's own clips */
+		float sug = st[0] - 0.05f;
+
+		sug = sug < 0.35f ? 0.35f : sug > 0.75f ? 0.75f : sug;
+		snprintf(msg, n, "profile from %d of %d clips (lowest %.2f, median %.2f); "
+			 "speaker_threshold=%.2f now, %.2f suggested; gate %s",
+			 kept, nv, st[0], st[1], cf.speaker_threshold, sug, gate_on ? "on" : "off");
+	}
+	rc = 0;
+out:
+	free(vecs);
+	free(mean);
+	logf_("enroll: %s", msg);
+	return rc;
+}
+
 static void
 heard(struct ev *e)
 {
@@ -1380,6 +1699,31 @@ heard(struct ev *e)
 			return;
 		}
 		set_mode(M_IDLE);
+		return;
+	}
+	tm.spk = e->spk;
+	if (gate_on && e->spk < cf.speaker_threshold) {
+		/* not the owner's voice (a video, someone in the room): nothing happens */
+		logf_("speaker gate: %.2f < %.2f, ignored", e->spk, cf.speaker_threshold);
+		wake_undo();
+		return;
+	}
+	if (vmode == VMODE_DICTATE) {
+		dictate(text, lang);
+		return;
+	}
+	{
+		char line[CMD_ACT];
+
+		if (cmds_match(&cmds, text, 0, line, sizeof line)) {
+			run_command(line, text, lang);
+			return;
+		}
+	}
+	if (vmode == VMODE_COMMAND && off < 0) {
+		/* command mode: speech that is no command, without the name, is not for ardai */
+		logf_("command mode: no command in what was heard");
+		wake_undo();
 		return;
 	}
 	ask(text, lang);
@@ -1504,6 +1848,66 @@ ctl_line(struct client *c, const char *line)
 		cJSON_AddStringToObject(o, "input", cf.input[0] ? cf.input : "default");
 		cJSON_AddStringToObject(o, "output", cf.output[0] ? cf.output : "default");
 		cJSON_AddItemToObject(o, "last", timings());
+		cJSON_AddNumberToObject(o, "commands", cmds.n);
+		cJSON_AddStringToObject(o, "commands_file", cmds.path);
+		cJSON_AddStringToObject(o, "speaker_gate", gate_on ? (owner ? "on" : "on, no profile")
+								   : "off");
+		cJSON_AddNumberToObject(o, "speaker_threshold", cf.speaker_threshold);
+	} else if (!strcmp(op, "mode")) {
+		const char *m = cJSON_GetStringValue(cJSON_GetObjectItem(j, "mode"));
+		int v = !m ? -1 : !strcmp(m, "wake") ? VMODE_WAKE : !strcmp(m, "command") ? VMODE_COMMAND
+			: !strcmp(m, "dictate") ? VMODE_DICTATE : -1;
+
+		if (v < 0) {
+			o = cJSON_CreateObject();
+			cJSON_AddStringToObject(o, "type", "error");
+			cJSON_AddStringToObject(o, "msg", "mode: wake, command or dictate");
+		} else {
+			if (mode == M_MUTED && v != VMODE_WAKE)
+				set_mode(M_IDLE);
+			set_vmode(v, 0);
+			earcon(v != VMODE_WAKE);
+			o = state_obj("ok");
+		}
+	} else if (!strcmp(op, "do")) {
+		/* a command as if it were said (keys, tests): the socket is the owner's own */
+		const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
+		char line[CMD_ACT];
+
+		tm.spk = -2;
+		if (t && vmode == VMODE_DICTATE) {
+			dictate(t, cf.speak_lang);
+			o = state_obj("ok");
+		} else if (t && cmds_match(&cmds, t, 0, line, sizeof line)) {
+			run_command(line, t, cf.speak_lang);
+			o = state_obj("ok");
+			cJSON_AddStringToObject(o, "action", line);
+		} else {
+			o = cJSON_CreateObject();
+			cJSON_AddStringToObject(o, "type", "error");
+			cJSON_AddStringToObject(o, "msg", "no command matches");
+		}
+	} else if (!strcmp(op, "reload")) {
+		struct cmds nc;
+		char e2[400];
+
+		if (cmds_load(&nc, cf.commands[0] ? cf.commands : NULL, e2, sizeof e2) < 0) {
+			o = cJSON_CreateObject();
+			cJSON_AddStringToObject(o, "type", "error");
+			cJSON_AddStringToObject(o, "msg", e2);
+		} else {
+			cmds_free(&cmds);
+			cmds = nc;
+			gate_setup();
+			o = state_obj("ok");
+			cJSON_AddNumberToObject(o, "commands", cmds.n);
+		}
+	} else if (!strcmp(op, "enroll")) {
+		char msg[600];
+		int rc = enroll(msg, sizeof msg);
+
+		o = state_obj(rc == 0 ? "ok" : "error");
+		cJSON_AddStringToObject(o, "msg", msg);
 	} else if (!strcmp(op, "listen")) {
 		if (mode == M_MUTED)
 			set_mode(M_IDLE);
@@ -1625,6 +2029,10 @@ load(char *err, size_t errlen)
 	aout = audio_out_open(cf.output, tts_rate(tts), err, errlen);
 	if (!aout)
 		return -1;
+	if (cmds_load(&cmds, cf.commands[0] ? cf.commands : NULL, err, errlen) < 0)
+		return -1;
+	if (!bench)
+		gate_setup();
 	return 0;
 }
 
@@ -1704,6 +2112,9 @@ main(int argc, char **argv)
 		logf_("out of memory");
 		return 1;
 	}
+	vmode = !bench && cf.start_mode ? VMODE_COMMAND : VMODE_WAKE;
+	tm.spk = -2;
+	last_cmd_ms = now_ms();
 	if (bench)
 		atomic_store(&listen_now, 1); /* the file holds the question, no wake word needed */
 	else
@@ -1783,6 +2194,12 @@ main(int argc, char **argv)
 		if (answer_done && (mode == M_THINK || mode == M_SPEAK) && !tts_busy && !playing &&
 		    !fifo_len(&play) && last_heard[0] && !ac) {
 			answer_finished();
+		}
+		/* command or dictation mode with nothing said for command_idle minutes: sleep */
+		if (vmode != VMODE_WAKE && cf.command_idle && mode == M_IDLE &&
+		    now_ms() - last_cmd_ms > (long long)cf.command_idle * 60000) {
+			set_vmode(VMODE_WAKE, 0);
+			earcon(0);
 		}
 		if (input_ended && mode == M_IDLE && !tts_busy && !playing && !fifo_len(&play)) {
 			int jobs;

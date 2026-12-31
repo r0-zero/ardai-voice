@@ -39,6 +39,12 @@ enum tts_engine {
 	TTS_NONE,       /* answers are not spoken (only shown) */
 };
 
+enum gate_mode {
+	GATE_AUTO, /* on when the owner's profile exists (ardai-voice enroll) */
+	GATE_ON,   /* always: with no profile nothing passes */
+	GATE_OFF,
+};
+
 enum barge_mode {
 	BARGE_WAKE, /* while ardai speaks, the wake word (or "dur") stops it */
 	BARGE_VAD,  /* any speech stops it: only with headphones or echo cancellation */
@@ -110,6 +116,19 @@ struct conf {
 	int earcon;           /* short sounds when ardai starts and stops listening */
 	int max_spoken;       /* chars of an answer read aloud; the rest is shown */
 	char speak_lang[8];   /* answer language when it cannot tell: tr */
+
+	/* hands-free: commands, dictation (cmd.h, act.h) */
+	char commands[CONF_PATH]; /* commands.conf; "" the default file */
+	int start_mode;           /* enum vmode: wake (default) or command */
+	int command_idle;         /* minutes without a command before command mode sleeps; 0 never */
+	int command_earcon;       /* a short tick after each command */
+
+	/* speaker gate (spk.h) */
+	int speaker_gate;                /* enum gate_mode */
+	char speaker_model[CONF_PATH];
+	char speaker_profile[CONF_PATH]; /* "" DATA/speaker/owner.emb */
+	char speaker_provider[16];
+	float speaker_threshold;         /* cosine for questions, commands and dictation */
 };
 
 void conf_defaults(struct conf *c);

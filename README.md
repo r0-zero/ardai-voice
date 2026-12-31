@@ -24,7 +24,14 @@ mikrofon → Silero VAD → uyandırma kelimesi → cümle sonu → Whisper → 
 
 ## Güvenlik ve gizlilik
 
-- Sesle hiçbir şey onaylanmaz. ardaid onay isterse ardai "Onayını bekliyorum: ... Ekrandan
+- **Ses kimliği kapısı:** `ardai-voice enroll` ile kendi sesinden bir profil çıkarınca
+  (`DATA/speaker/owner.emb`, yalnızca sayılar, ses yok) ardai-voiced yalnızca senin sesine
+  uyar: sorular, komutlar ve dikte. Videodaki ya da odadaki başka birinin sesi yok sayılır.
+  Ayrıntı aşağıda, "Eller yok modu".
+- Komutlar yalnızca `commands.conf` ve yerleşik tablodan gelir; söylenen söz yalnızca
+  boşlukları doldurur (`{n}`, `{key}`), eylemi hiçbir zaman model seçmez.
+- Dikte edilen metin hiçbir modele gitmez ve günlüğe yazılmaz (parola olabilir).
+- Sesle hiçbir şey onaylanmaz (bu dalda değişmedi; sesle onay ardai tarafında gelecek). ardaid onay isterse ardai "Onayını bekliyorum: ... Ekrandan
   onaylayabilirsin." der; onay her zamanki gibi ekrandan verilir.
 - Hızlı yoldaki model hiçbir araç kullanamaz, yalnızca konuşur.
 - Ses kaydı tutulmaz; yalnızca uyandırma kelimesi klipleri (en çok 4 saniye) eğitim için
@@ -92,6 +99,64 @@ Sonra "Ardai, saat kaç?" de. Uyandırma modeli henüz yoksa (aşağıda) Whispe
 çalışır ama Whisper GPU'da sürekli yüklü kalır ve her konuşmada biraz çalışır. Model varsa
 Whisper yalnızca addan sonra çalışır ve 10 dakika soru gelmezse GPU'dan çıkar
 (`asr_unload_after`); ondan sonraki ilk soru, model yeniden yüklenirken biraz gecikir.
+
+## Eller yok modu: komutlar ve dikte
+
+Üç dinleme modu (`ardai-voice mode ...`, ya da sesle):
+
+| mod | nasıl | çıkış |
+|---|---|---|
+| `wake` (varsayılan) | "ardai, tag üç" ya da "ardai, saat kaç" | |
+| `command` | ad yok: "tag üç", "kapat", "firefox aç", "tuş kontrol shift te" | "uyu" |
+| `dictate` | söylenen her şey odaktaki pencereye yazılır | "yazı bitti" |
+
+"ardai komut modu" komut moduna, "yazı modu" dikteye geçirir. Komut modunda komut olmayan
+konuşma (adı söylenmeden) ardaid'e gitmez, yok sayılır; adla başlarsa her zamanki gibi soru.
+ardai konuşurken boştaki konuşma komut olarak alınmaz (kendi sesi komut olmasın).
+
+```
+söz -> text_fold -> commands.conf satırları, sonra yerleşik tablo (tam eşleşme)
+     -> eylem: pdwm IPC | spawn (pdwm başlatır) | app (.desktop) | XTEST tuş/yazı/tık/kaydır
+     -> kısa bir "tık" sesi; hata sesli söylenir
+```
+
+Yerleşik komutlardan bazıları (hepsi `src/cmd.c` başında, Türkçe ve İngilizce):
+
+- pencere/tag: `tag {n}`, `taşı {n}`, `sonraki tag`, `sonraki pencere`, `ana yap`, `kapat`,
+  `tam ekran`, `yüzdür`, `sonraki yerleşim`, `barı gizle`
+- program: `terminal aç`, `{w} aç` (adı ya da dosya adı {w} olan .desktop girdisi)
+- tuş: `tuş {key}`, `kopyala`, `yapıştır`, `geri al`, `kaydet`, `yeni sekme`, `enter`,
+  `iptal`, `yukarı`/`aşağı`/`sola`/`sağa`, `sayfa aşağı`
+- fare: `tıkla`, `sağ tıkla`, `çift tıkla`, `aşağı kaydır {n}`
+- yazı: `yaz {text}`; dikte içinde `yeni satır`, `son kelimeyi sil`, `yazı bitti`
+
+Kendi komutların `~/.config/phyos/ardai-voice/commands.conf`'ta (örnek:
+`commands.conf.example`), değişiklikten sonra `ardai-voice reload`. Bir tuşa bağlamak için
+`ardai-voice do "tag üç"` sözü söylenmiş gibi çalıştırır.
+
+`tam ekran`, `yüzdür`, `sonraki pencere`, `ana yap` pdwm'in `togglefullscreen`,
+`togglefloating`, `focusstack`, `zoom` IPC komutlarını ister (pdwm `phyos/ipc-window-cmds`).
+
+XTEST için ardai-voiced X ekranına bağlanır: `$DISPLAY`, yoksa `:0` (systemd kullanıcı
+servisinde `systemctl --user import-environment DISPLAY XAUTHORITY` oturum açılışında).
+
+### Ses kimliği kapısı
+
+```
+her tur: Whisper metni + aynı ses -> CAM++ (sherpa-onnx) -> konuşmacı vektörü v
+geçer   <=> cos(v, owner.emb) >= speaker_threshold     (varsayılan 0.55)
+```
+
+1. `ardai-voice-models` konuşmacı modelini de indirir (29 MB).
+2. Kendi sesinden klip: `wake-heard` zaten birikiyor; daha iyisi için
+   `ardai-voice record -n 20 speech` (normal konuş).
+3. `ardai-voice enroll`: klipleri ortalar, başkasına ait gibi duran klipleri atar, profili
+   yazar ve bir eşik önerir. Kapı `speaker_gate=auto` ile o andan itibaren açık.
+4. Her turun benzerliği `turns.jsonl`'de `speaker` alanında; eşiği buna bakarak ayarla.
+
+Sınırlar: kapı birinin *sesinin kaydını* durdurmaz (kayıttan oynatılan senin sesin geçer).
+Onaylar için ayrıca rastgele 2 haneli sayı ve yüz kontrolü gelecek (ardai tarafı); sudo
+her zaman ardai-root'un TOTP doğrulamasıyla kalır.
 
 ## pdwm ve pdwmbar
 
@@ -178,7 +243,8 @@ JSON satırı olarak stdin'ine yazar (`{"text": "...", "lang": "tr"}`). Program 
 ## Testler
 
 ```sh
-make test                                   # birim testleri; modeller varsa eğitim ile C akışının
+make test                                   # birim testleri (komut dilbilgisi, eylemler, ses
+                                            # kimliği profili; Xvfb varsa XTEST); modeller varsa eğitim ile C akışının
                                             # aynı puanı verdiği ve uçtan uca test
 VOICE_MODELS=/data/models/voice VOICE_TEST_WAV=/tmp/soru.wav VOICE_TEST_ASR=sherpa-onnx-whisper-turbo \
 	sh tests/test_e2e.sh                     # sahte ardaid ve sahte yerel modelle beş senaryo
