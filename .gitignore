@@ -1,0 +1,5 @@
+*.o
+/ardai-voiced
+/ardai-voice
+/tests/bin/
+__pycache__/
