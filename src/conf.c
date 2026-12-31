@@ -42,11 +42,12 @@ conf_defaults(struct conf *c)
 	c->asr = ASR_AUTO;
 	S(c->whisper_model, "ggml-large-v3-turbo.bin");
 	c->whisper_gpu = 1;
-	S(c->sherpa_asr, "sherpa-onnx-whisper-large-v3");
+	S(c->sherpa_asr, "sherpa-onnx-whisper-turbo");
 	S(c->asr_provider, "cpu");
 	S(c->language, "tr");
 	S(c->asr_prompt, "ardai, phyOS, pdwm, pdwmbar, physettings, Claude, commit, branch");
 	c->asr_threads = 4;
+	c->asr_unload_after = 10;
 
 	c->tts = TTS_SUPERTONIC;
 	S(c->tts_model, "sherpa-onnx-supertonic-3-tts-int8-2026-05-11");
@@ -215,6 +216,7 @@ set(struct conf *c, const char *k, const char *v)
 	TEXTKEY(asr_provider)
 	TEXTKEY(asr_prompt)
 	NUMKEY(asr_threads, 1, 64)
+	NUMKEY(asr_unload_after, 0, 1440)
 	PATHKEY(tts_model)
 	PATHKEY(tts_voice_tr)
 	PATHKEY(tts_voice_en)

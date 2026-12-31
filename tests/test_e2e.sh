@@ -1,7 +1,8 @@
 #!/bin/sh
 # Spoken question in, spoken answer out, against fake ardaid and llama-server sockets.
 # Needs the models (VOICE_MODELS=folder with silero_vad.onnx, sherpa-onnx-whisper-tiny,
-# the Supertonic folder) and a 16 kHz question WAV (VOICE_TEST_WAV, English, no name).
+# the Supertonic folder; VOICE_TEST_ASR names another sherpa Whisper folder) and a 16 kHz
+# question WAV (VOICE_TEST_WAV, English, no name).
 # Skips without them.
 set -u
 M=${VOICE_MODELS:-}
@@ -18,7 +19,7 @@ cat > "$T/voice.conf" <<CONF
 models=$M
 data=$T/data
 asr=sherpa
-sherpa_asr=sherpa-onnx-whisper-tiny
+sherpa_asr=${VOICE_TEST_ASR:-sherpa-onnx-whisper-tiny}
 language=en
 wake=off
 tts_threads=4

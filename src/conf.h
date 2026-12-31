@@ -75,6 +75,7 @@ struct conf {
 	char language[8];                /* tr, en, auto */
 	char asr_prompt[CONF_TEXT];      /* words ASR should know: names, programs */
 	int asr_threads;
+	int asr_unload_after; /* minutes idle before Whisper leaves the GPU (wake model only), 0: never */
 
 	/* speech synthesis */
 	int tts;                         /* enum tts_engine */

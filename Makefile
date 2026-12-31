@@ -4,9 +4,12 @@ CFLAGS ?= -O2 -g
 XCFLAGS = -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -pthread
 
 # sherpa-onnx (C API) and the ONNX Runtime it ships: SHERPA=/prefix with include/ and lib/
-SHERPA ?= /usr/local
+# (the README puts it in /data/opt/sherpa_onnx)
+SHERPA ?= $(firstword $(foreach d,/data/opt/sherpa_onnx /usr/local /usr,$(if $(wildcard \
+	$(d)/include/sherpa-onnx/c-api/c-api.h),$(d))) /usr/local)
 # ONNX Runtime headers (onnxruntime_c_api.h); the library is the one sherpa-onnx uses
 ORT_INC ?= $(firstword $(foreach d,$(SHERPA)/include/onnxruntime $(SHERPA)/include \
+	$(wildcard /data/opt/onnxruntime-linux-x64-*/include) \
 	/usr/include/onnxruntime /usr/local/include/onnxruntime,$(if $(wildcard \
 	$(d)/onnxruntime_c_api.h),$(d))))
 # whisper.cpp (optional, the fast GPU path): WHISPER=/prefix with include/whisper.h, lib/
@@ -57,14 +60,14 @@ tests/bin/oww_score: tests/oww_score.c $(CORE)
 test: $(TESTS) tests/bin/oww_score ardai-voiced
 	@set -e; for t in $(TESTS); do $$t; done
 	@sh tests/test_models.sh
-	@echo "TUM TESTLER GECTI"
+	@echo "all tests passed"
 
 install: all
 	install -Dm755 ardai-voiced $(DESTDIR)$(PREFIX)/bin/ardai-voiced
 	install -Dm755 ardai-voice $(DESTDIR)$(PREFIX)/bin/ardai-voice
 	install -Dm644 systemd/ardai-voice.service $(DESTDIR)$(PREFIX)/lib/systemd/user/ardai-voice.service
 
-# sudo'suz: ~/.local/bin
+# no root needed: ~/.local/bin
 install-scripts:
 	install -Dm755 scripts/ardai-voice-models $(HOME)/.local/bin/ardai-voice-models
 

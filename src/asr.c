@@ -66,6 +66,7 @@ asr_open(const struct conf *c, char *err, size_t errlen)
 	char path[CONF_PATH];
 	int engine = c->asr;
 
+	(void)path; /* unused when built without whisper.cpp */
 	if (!a)
 		return NULL;
 	a->threads = c->asr_threads;
@@ -149,6 +150,99 @@ asr_name(const struct asr *a)
 	return a->name;
 }
 
+/* the starts of the words of s, at most max */
+static int
+split_words(char *s, char **w, int max)
+{
+	int n = 0;
+	char *p = s;
+
+	while (*p && n < max) {
+		while (*p == ' ')
+			p++;
+		if (!*p)
+			break;
+		w[n++] = p;
+		while (*p && *p != ' ')
+			p++;
+	}
+	return n;
+}
+
+static int
+same_word(const char *a, const char *b)
+{
+	/* "olacak?" and "olacak." are the same word; case does not matter */
+	while (*a && *a != ' ' && *b && *b != ' ') {
+		if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+			break;
+		a++, b++;
+	}
+	while (*a && *a != ' ' && ispunct((unsigned char)*a))
+		a++;
+	while (*b && *b != ' ' && ispunct((unsigned char)*b))
+		b++;
+	return (!*a || *a == ' ') && (!*b || *b == ' ');
+}
+
+void
+asr_drop_repeats(char *s)
+{
+	char buf[4096], *w[512];
+	int n, i, k, len;
+
+	snprintf(buf, sizeof buf, "%s", s);
+	n = split_words(buf, w, 512);
+	/* a phrase of 3+ words said again right after itself, or of 2 words three times:
+	 * people don't, a decoder stuck in a loop does */
+	for (len = 2; len <= n / 2; len++)
+		for (i = 0; i + 2 * len <= n; i++) {
+			int run = 1, end;
+
+			for (k = 0; k < len && same_word(w[i + k], w[i + len + k]); k++)
+				;
+			if (k < len)
+				continue;
+			end = i + 2 * len;
+			run = 2;
+			while (end + len <= n) {
+				for (k = 0; k < len && same_word(w[i + k], w[end + k]); k++)
+					;
+				if (k < len)
+					break;
+				end += len;
+				run++;
+			}
+			if (len == 2 && run < 3)
+				continue;
+			/* a cut-off start of the phrase after the run goes too */
+			for (k = 0; end + k < n && k < len && same_word(w[i + k], w[end + k]); k++)
+				;
+			if (end + k == n)
+				end = n;
+			/* keep words [0, i + len) and [end, n) */
+			{
+				char out[4096];
+				size_t o = 0;
+
+				for (k = 0; k < n; k++) {
+					const char *p;
+
+					if (k >= i + len && k < end)
+						continue;
+					for (p = w[k]; *p && *p != ' ' && o + 2 < sizeof out; p++)
+						out[o++] = *p;
+					out[o++] = ' ';
+				}
+				while (o && out[o - 1] == ' ')
+					o--;
+				out[o] = 0;
+				strcpy(s, out);
+			}
+			return;
+		}
+}
+
 static void
 clean(char *s)
 {
@@ -203,6 +297,8 @@ sherpa_rec(struct asr *a, const char *lang, char *err, size_t errlen)
 	c.model_config.whisper.language = li == 2 ? "" : lang;
 	c.model_config.whisper.task = "transcribe";
 	c.model_config.whisper.tail_paddings = -1;
+	/* as above for whisper.cpp: without segment timestamps turbo repeats itself */
+	c.model_config.whisper.enable_segment_timestamps = 1;
 	c.model_config.tokens = tok;
 	c.model_config.num_threads = a->threads;
 	c.model_config.provider = a->provider;
@@ -234,7 +330,9 @@ asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const char 
 		p.detect_language = 0;
 		p.translate = 0;
 		p.no_context = 1;
-		p.no_timestamps = 1;
+		/* with timestamps Whisper ends a segment where the speech ends; without them
+		 * turbo can read the same sentence again and again */
+		p.no_timestamps = 0;
 		p.single_segment = 0;
 		p.print_progress = 0;
 		p.print_realtime = 0;
@@ -242,7 +340,8 @@ asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const char 
 		p.print_timestamps = 0;
 		p.suppress_blank = 1;
 		p.suppress_nst = 1;
-		p.temperature_inc = 0.0f; /* no fallback decodes: speed over a rare retry */
+		/* the default fallback: a decode that repeats itself is tried again warmer */
+		p.temperature_inc = 0.2f;
 		p.initial_prompt = prompt && *prompt ? prompt : NULL;
 		if (whisper_full(a->w, p, pcm, (int)n) != 0) {
 			snprintf(err, errlen, "whisper.cpp failed");
@@ -268,6 +367,7 @@ asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const char 
 				snprintf(lang_out, lang_cap, "%s", whisper_lang_str(id));
 		}
 		clean(out);
+		asr_drop_repeats(out);
 		if (asr_is_hallucination(out))
 			out[0] = 0;
 		return 0;
@@ -301,6 +401,7 @@ asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const char 
 		SherpaOnnxDestroyOfflineRecognizerResult(res);
 		SherpaOnnxDestroyOfflineStream(s);
 		clean(out);
+		asr_drop_repeats(out);
 		if (asr_is_hallucination(out))
 			out[0] = 0;
 		return 0;

@@ -414,6 +414,10 @@ static pthread_mutex_t jmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
 static struct job *jhead;
 static int asr_running; /* under jmu: a job is being recognized */
+static long long asr_used;    /* under jmu: ms when the last job ended */
+static long long asr_idle_ms; /* unload Whisper after this long without a job, 0: never */
+static int asr_loaded = 1;    /* under jmu: asr is open (it is set to NULL when unloaded) */
+static char asr_label[160];   /* asr_name(), kept while asr is unloaded */
 
 static void
 asr_submit(float *pcm, size_t n, int kind, int by_oww, int followup, long long t_end)
@@ -450,8 +454,30 @@ asr_main(void *arg)
 		long long t0;
 
 		pthread_mutex_lock(&jmu);
-		while (!jhead && !quit)
+		while (!jhead && !quit) {
+			if (asr && asr_idle_ms > 0) {
+				/* nothing to recognize for a while: free the GPU, load again on use */
+				struct timespec ts;
+				long long until = asr_used + asr_idle_ms;
+
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_sec += (until - now_ms()) / 1000 + 1;
+				if (pthread_cond_timedwait(&jcv, &jmu, &ts) == ETIMEDOUT && !jhead &&
+				    now_ms() >= until) {
+					struct asr *old = asr;
+
+					asr = NULL;
+					asr_loaded = 0;
+					pthread_mutex_unlock(&jmu);
+					asr_free(old);
+					logf_("speech recognition unloaded after %d idle minutes",
+					      cf.asr_unload_after);
+					pthread_mutex_lock(&jmu);
+				}
+				continue;
+			}
 			pthread_cond_wait(&jcv, &jmu);
+		}
 		j = jhead;
 		if (j) {
 			jhead = j->next;
@@ -461,7 +487,23 @@ asr_main(void *arg)
 		if (!j)
 			break;
 		t0 = now_ms();
-		if (asr_run(asr, j->pcm, j->kind == A_CHECK ? j->n_check : j->n, cf.language, cf.asr_prompt, text, sizeof text, lang,
+		if (!asr) {
+			struct asr *a = asr_open(&cf, err, sizeof err);
+
+			if (a) {
+				logf_("speech recognition loaded again (%lld ms)", now_ms() - t0);
+				pthread_mutex_lock(&jmu);
+				asr = a;
+				asr_loaded = 1;
+				pthread_mutex_unlock(&jmu);
+			} else {
+				logf_("speech recognition: %s", err);
+			}
+		}
+		if (!asr) {
+			text[0] = 0;
+			lang[0] = 0;
+		} else if (asr_run(asr, j->pcm, j->kind == A_CHECK ? j->n_check : j->n, cf.language, cf.asr_prompt, text, sizeof text, lang,
 			    sizeof lang, err, sizeof err) < 0) {
 			logf_("speech recognition: %s", err);
 			text[0] = 0;
@@ -488,6 +530,7 @@ asr_main(void *arg)
 		free(j->pcm);
 		free(j);
 		pthread_mutex_lock(&jmu);
+		asr_used = now_ms();
 		asr_running = 0;
 		pthread_mutex_unlock(&jmu);
 	}
@@ -811,7 +854,11 @@ ctl_open(void)
 
 	snprintf(sock_path, sizeof sock_path, "%s/ardai-voice.sock",
 		 r && *r ? r : "/tmp");
-	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+	if (strlen(sock_path) >= sizeof sa.sun_path) {
+		logf_("control socket %s: path too long", sock_path);
+		return -1;
+	}
+	memcpy(sa.sun_path, sock_path, strlen(sock_path) + 1);
 	unlink(sock_path);
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 8) < 0) {
@@ -850,6 +897,7 @@ static struct {
 	long long t_end, t_asr_done, t_sent, t_first_text, t_first_queued;
 	long long asr_ms;
 	int by_oww;
+	const char *wake; /* "model", "name" (Whisper heard it), "followup", "key" (listen) */
 	const char *lane; /* "fast", "ardai", "fast+ardai" (handed over) */
 } tm;
 static unsigned q_gen;          /* the question being answered (fast lane pieces carry it) */
@@ -901,10 +949,15 @@ drain_sentences(int all)
 		speak(s);
 }
 
+static struct ardaic *ac_reading; /* the client ardaic_read is in, closed after it returns */
+static struct ardaic *ac_closing;
+
 static void
 end_question(void)
 {
-	if (ac)
+	if (ac && ac == ac_reading)
+		ac_closing = ac; /* on_ardai runs inside ardaic_read: close it there, after */
+	else if (ac)
 		ardaic_close(ac);
 	ac = NULL;
 	ac_req = 0;
@@ -945,6 +998,8 @@ on_ardai(cJSON *m, void *ud)
 	cJSON *d = cJSON_GetObjectItem(m, "data");
 	long req = (long)cJSON_GetNumberValue(cJSON_GetObjectItem(m, "req"));
 
+	if (!ac)
+		return; /* lines after the question ended, in the same read */
 	if (!strcmp(type, "accepted")) {
 		ac_req = req;
 		return;
@@ -1150,7 +1205,7 @@ timings(void)
 	long long fa = first_audio;
 
 	cJSON_AddStringToObject(o, "heard", last_heard);
-	cJSON_AddBoolToObject(o, "wake_word", tm.by_oww);
+	cJSON_AddStringToObject(o, "wake", tm.wake ? tm.wake : "");
 	cJSON_AddStringToObject(o, "lane", tm.lane ? tm.lane : "");
 	cJSON_AddNumberToObject(o, "asr_ms", (double)tm.asr_ms);
 	if (tm.t_end) {
@@ -1247,6 +1302,7 @@ heard(struct ev *e)
 	tm.t_asr_done = now_ms();
 	tm.by_oww = e->by_oww;
 	off = text_wake(text, cf.wake_words, cf.nwake_words);
+	tm.wake = e->by_oww ? "model" : off >= 0 ? "name" : e->followup ? "followup" : "key";
 	if (e->kind == A_CHECK && off < 0 && !e->followup)
 		return; /* idle speech without the name: not for ardai */
 	if (off < 0 && e->by_oww && cf.wake_confirm) {
@@ -1381,7 +1437,14 @@ ctl_line(struct client *c, const char *line)
 	}
 	if (!strcmp(op, "status")) {
 		o = state_obj("status");
-		cJSON_AddStringToObject(o, "asr", asr_name(asr));
+		pthread_mutex_lock(&jmu);
+		{
+			char l[200];
+
+			snprintf(l, sizeof l, "%s%s", asr_label, asr_loaded ? "" : " (unloaded)");
+			cJSON_AddStringToObject(o, "asr", l);
+		}
+		pthread_mutex_unlock(&jmu);
 		cJSON_AddStringToObject(o, "tts", tts_name(tts));
 		cJSON_AddStringToObject(o, "wake", ww_on ? "openWakeWord" : asr_wake ? "asr"
 										   : "off");
@@ -1575,6 +1638,10 @@ main(int argc, char **argv)
 		logf_("%s", err);
 		return 1;
 	}
+	snprintf(asr_label, sizeof asr_label, "%s", asr_name(asr));
+	/* Whisper hears every segment when it is the wake word: then it stays loaded */
+	asr_idle_ms = asr_wake ? 0 : (long long)cf.asr_unload_after * 60000;
+	asr_used = now_ms();
 	logf_("ready: wake %s, %s, %s", ww_on ? "openWakeWord" : asr_wake ? "by speech" : "off",
 	      asr_name(asr), tts_name(tts));
 	evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -1635,11 +1702,21 @@ main(int argc, char **argv)
 					clients[slot].fd = fd;
 				}
 			} else if (ac && pf[i].fd == ardaic_fd(ac)) {
-				if (ardaic_read(ac, on_ardai, NULL) < 0) {
+				struct ardaic *cur = ac;
+				int rc;
+
+				ac_reading = cur;
+				rc = ardaic_read(cur, on_ardai, NULL);
+				ac_reading = NULL;
+				if (rc < 0 && ac == cur) {
 					/* ardaid closed: what was streamed is all there is */
 					drain_sentences(1);
 					answer_done = 1;
 					end_question();
+				}
+				if (ac_closing) {
+					ardaic_close(ac_closing);
+					ac_closing = NULL;
 				}
 			} else {
 				for (int k = 0; k < nc; k++)

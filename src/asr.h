@@ -25,3 +25,5 @@ int asr_run(struct asr *a, const float *pcm, size_t n, const char *lang, const c
 
 /* Whisper's well-known inventions on silence or noise ("Altyazı M.K."): 1 when text is one */
 int asr_is_hallucination(const char *text);
+/* a phrase the decoder repeated in a loop, said once (in place) */
+void asr_drop_repeats(char *text);

@@ -122,6 +122,7 @@ open_supertonic(const struct conf *c, char *err, size_t errlen)
 	return t;
 }
 
+#ifdef HAVE_ESPEAK
 /* the .onnx file of a Piper voice folder (the one with a .onnx.json next to it) */
 static int
 piper_files(const char *dir, char *model, char *tokens, size_t n)
@@ -180,6 +181,7 @@ open_piper(const struct conf *c, const char *voice, char *err, size_t errlen)
 	return t;
 }
 #endif
+#endif
 
 #ifdef HAVE_ESPEAK
 /*
@@ -188,6 +190,33 @@ open_piper(const struct conf *c, const char *voice, char *err, size_t errlen)
  * espeak adds ("(en)") left out. espeak works on the clause, so the punctuation is
  * taken from the input text between two calls (espeak-ng 1.51 has no terminator API).
  */
+/*
+ * The punctuation that ended the clause espeak just read from [start, end). espeak moves
+ * its pointer one character into the next clause, so when more text follows, the mark
+ * can sit one character (and some spaces) before end.
+ */
+static char
+clause_punct(const char *start, const char *end, int more)
+{
+	const char *q = end;
+
+	while (q > start && (q[-1] == ' ' || q[-1] == '\n' || q[-1] == '\t'))
+		q--;
+	if (q > start && strchr(".?!,:;", q[-1]))
+		return q[-1];
+	if (!more)
+		return 0;
+	while (q > start && ((unsigned char)q[-1] & 0xc0) == 0x80)
+		q--;
+	if (q > start)
+		q--;
+	while (q > start && (q[-1] == ' ' || q[-1] == '\n' || q[-1] == '\t'))
+		q--;
+	if (q > start && strchr(".?!,:;", q[-1]))
+		return q[-1];
+	return 0;
+}
+
 static int espeak_ready;
 static char espeak_voice[16];
 
@@ -220,10 +249,7 @@ phonemize(const char *text, const char *lang, int32_t **cps, int32_t **lens, int
 
 		ph = espeak_TextToPhonemes((const void **)&p, espeakCHARS_UTF8, espeakPHONEMES_IPA);
 		e = p ? p : start + strlen(start);
-		while (e > start && (e[-1] == ' ' || e[-1] == '\n' || e[-1] == '\t'))
-			e--;
-		if (e > start && strchr(".?!,:;", e[-1]))
-			punct = e[-1];
+		punct = clause_punct(start, e, p != NULL);
 		for (; ph && *ph; ph++) {
 			if (*ph == '(') { /* (en) ... (tr): the language switches */
 				const char *q = strchr(ph, ')');

@@ -34,8 +34,8 @@ usage(void)
 	      "  mute | unmute       microphone off / on (no wake word while muted)\n"
 	      "  toggle              listen when idle, stop when listening or speaking\n"
 	      "  watch               print every state change (for a bar block)\n"
-	      "  bar                 one line for pdwmbar: an icon for the state\n"
-	      "  record [-n N] NAME  record N clips (default 50) into data=/recordings/NAME:\n"
+	      "  bar                 for a pdwmbar block: an icon line at every state change\n"
+	      "  record [-n N] NAME  record N clips (default 50) into DATA/recordings/NAME:\n"
 	      "                      NAME ardai: say the name once per clip; NAME speech:\n"
 	      "                      talk normally (negatives for training)\n"
 	      "  bench WAV [OUT.wav] one spoken question from a 16 kHz WAV through ardai, then\n"
@@ -59,7 +59,15 @@ connect_daemon(void)
 	struct sockaddr_un sa = {.sun_family = AF_UNIX};
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
-	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path());
+	const char *path = sock_path();
+
+	if (strlen(path) >= sizeof sa.sun_path) {
+		fprintf(stderr, "ardai-voice: socket path too long: %s\n", path);
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	memcpy(sa.sun_path, path, strlen(path) + 1);
 	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
 		fprintf(stderr, "ardai-voice: ardai-voiced is not running "
 				"(systemctl --user start ardai-voice)\n");
