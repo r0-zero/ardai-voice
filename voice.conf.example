@@ -125,3 +125,12 @@
 #speaker_threshold_approve=0.65
 # seconds to answer an approval after it is read out
 #approve_listen=45
+# one more check once the number was right, before the approval (or the sudo code) goes:
+# a command that writes JSON lines ({"say": ...} prompts, then {"ok": ...}), e.g. the face
+# check of the private ardai-face. Empty: none.
+#approve_factor=
+# when it cannot check (no camera, no profile: exit 2): voice = go on by voice alone,
+# deny = the approval stays on the screen
+#approve_factor_unavailable=voice
+# seconds the check may take, its prompts included
+#approve_factor_timeout=40

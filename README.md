@@ -181,6 +181,27 @@ sen: "reddet" -> ok:false
 - "dur" her şeyi iptal eder, bekleyen onay dahil.
 - `voice_approve=off` ile kapanır.
 
+#### Ek kontrol: approve_factor
+
+Sayı tuttuktan sonra, onay (ya da sudo kodu) gitmeden önce bir program daha çalışabilir. Örnek:
+sahibin yüzünü ve canlı olduğunu kontrol eden özel `ardai-face`.
+
+```
+voice.conf: approve_factor=ardai-face verify --json
+"onayla 42" tuttu -> sh -c "$approve_factor", stdout'tan JSON satırları:
+  {"say":"Kameraya bak."}                    ardai söyler
+  {"say":"Başını sola çevir."}
+  {"ok":true}                + çıkış 0       -> onay / "kod de ..."
+  {"ok":false,"say":"..."}                   -> onay ekranda kalır
+  {"ok":false,"unavailable":true} + çıkış 2  -> approve_factor_unavailable:
+                                                voice: yalnızca sesle devam, deny: ekranda kalır
+```
+
+- Geçmek için hem son satırda `"ok":true` hem çıkış 0 gerekir; satırsız çıkış, çökme ya da
+  `approve_factor_timeout` (40 sn) geçmez.
+- Kontrol sürerken "reddet" ve "dur" ad gerekmeden duyulur; ikisi de programı durdurur.
+- Program kendi süreç grubunda çalışır, durdurulunca başlattıkları da durur.
+
 ## pdwm ve pdwmbar
 
 - `ardai-voice toggle`: boştaysa dinlemeye başlar, dinliyor ya da konuşuyorsa durdurur. Bir
