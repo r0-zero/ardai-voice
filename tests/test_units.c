@@ -1,10 +1,12 @@
 /* turn endpointing, the config file and the playback FIFO */
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "asr.h"
 #include "conf.h"
+#include "fast.h"
 #include "fifo.h"
 #include "t.h"
 #include "turn.h"
@@ -259,10 +261,41 @@ repeats(void)
 	CHECK_STR(s, "aç kapat sonra bitir");
 }
 
+/* the fast lane reads CLAUDE.md with its imports, like Claude Code */
+static void
+memory(void)
+{
+	char dir[] = "/tmp/ardai-voice-mem-XXXXXX", md[64], model[64], *m;
+	FILE *f;
+
+	CHECK(mkdtemp(dir) != NULL);
+	m = fast_memory(dir);
+	CHECK_STR(m, "");
+	free(m);
+	snprintf(md, sizeof md, "%s/CLAUDE.md", dir);
+	snprintf(model, sizeof model, "%s/MODEL.md", dir);
+	f = fopen(model, "w");
+	for (int i = 0; i < 2000; i++)
+		fputs("- likes vim keys\n", f);
+	fputs("LAST", f);
+	fclose(f);
+	f = fopen(md, "w");
+	fprintf(f, "# mine\n@%s\n@/nonexistent/x.md\nmail a@b\n", model);
+	fclose(f);
+	m = fast_memory(dir);
+	CHECK(!strncmp(m, "# mine\n- likes vim keys\n", 24));
+	CHECK(strstr(m, "LAST\n\nmail a@b\n") != NULL);
+	free(m);
+	unlink(md);
+	unlink(model);
+	rmdir(dir);
+}
+
 int
 main(void)
 {
 	RUN(repeats);
+	RUN(memory);
 	RUN(turn_basic);
 	RUN(turn_short_blip);
 	RUN(turn_timeout_and_max);
