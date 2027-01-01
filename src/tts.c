@@ -341,8 +341,8 @@ open_command(struct tts *t, const char *cmd, char *err, size_t errlen)
 	t->to = fdopen(in[1], "w");
 	t->from = fdopen(out[0], "r");
 	/* the program says its rate first: "rate 24000" */
-	if (!fgets(line, sizeof line, t->from) || sscanf(line, "rate %d", &t->rate) != 1 ||
-	    t->rate < 8000 || t->rate > 96000) {
+	if (!t->to || !t->from || !fgets(line, sizeof line, t->from) ||
+	    sscanf(line, "rate %d", &t->rate) != 1 || t->rate < 8000 || t->rate > 96000) {
 		snprintf(err, errlen, "tts_command did not start with \"rate N\": %s", cmd);
 		return -1;
 	}

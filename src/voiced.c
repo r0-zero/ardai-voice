@@ -86,7 +86,9 @@ struct ev {
 	int kind;          /* EV_ASR: enum asr_kind */
 	int by_oww;        /* EV_WAKE, EV_TURN, EV_ASR: 0, or the number of the classifier's wake
 			      the turn began with (1, 2, ...) */
-	int followup;      /* EV_SEGMENT, EV_ASR: heard in the follow-up window (no name needed) */
+	int followup;      /* EV_SEGMENT, EV_TURN, EV_ASR: heard in the follow-up window (no name
+			      needed) */
+	int voiced;        /* EV_TIMEOUT: the wake's audio holds speech, so maybe the name */
 	long long t_end;   /* ms when the speech ended (for latency) */
 	long long t_asr;   /* EV_ASR: ms the recognition took */
 	char *text;        /* EV_ASR, EV_FAST_TEXT, EV_FAST_END: the question */
@@ -144,7 +146,7 @@ static long long last_typed_ms; /* main thread: dictation, for the space between
 static pthread_mutex_t spkmu = PTHREAD_MUTEX_INITIALIZER;
 static struct spk *spk;
 static float *owner;
-static int owner_dim, owner_clips;
+static int owner_dim;
 static atomic_int gate_on;      /* turns are measured, and only the owner's pass */
 
 static long long
@@ -284,13 +286,21 @@ listen_params(void)
 	return p;
 }
 
+/* idle speech that needs no name: a follow-up, or command and dictation modes */
+static int
+no_name_needed(void)
+{
+	return now_ms() < followup_until || vmode != VMODE_WAKE;
+}
+
 static void *
 proc_main(void *arg)
 {
 	int16_t fr[FRAME], owbuf[OWW_STEP];
 	float ff[FRAME];
 	int own = 0, listening = 0, by_oww = 0, barge_frames = 0;
-	long long listen_from = 0, seg_from = -1;
+	int from_idle = 0, turn_fu = 0, voiced = 0;
+	long long listen_from = 0, seg_from = -1, last_voice = -WAKE_BACK;
 	struct turn t, idle_t;
 	struct turn_params lp = listen_params(), ip = lp;
 	char err[300];
@@ -315,6 +325,8 @@ proc_main(void *arg)
 		prob = vad_prob(vad, ff);
 		if (prob < 0)
 			prob = 0;
+		if (prob >= cf.vad_on)
+			last_voice = hist_pos;
 		m = mode;
 		if (m == M_MUTED) {
 			listening = 0;
@@ -324,6 +336,7 @@ proc_main(void *arg)
 		if (atomic_exchange(&listen_now, 0) && !listening) {
 			listening = 1;
 			by_oww = 0;
+			from_idle = turn_fu = 0;
 			listen_from = hist_pos - FRAME;
 			turn_begin(&t, &lp);
 			mode = M_LISTEN;
@@ -357,9 +370,19 @@ proc_main(void *arg)
 						if (early_confirm) /* the name, for Whisper */
 							post_audio(EV_WAKE, listen_from, by_oww, 0,
 								   now_ms());
+						voiced = hist_pos - last_voice < WAKE_BACK;
+						/* the window may still be open when ardai answers again */
+						from_idle = m == M_IDLE;
+						turn_fu = from_idle && no_name_needed();
+						/* it fired inside a follow-up question: that is the turn */
+						int in_seg = turn_fu && seg_from >= 0;
+						if (in_seg && seg_from < listen_from)
+							listen_from = seg_from;
+						seg_from = -1;
+						turn_begin(&idle_t, &ip);
 						turn_begin(&t, &lp);
 						/* still speaking: "ardai, ..." in one breath */
-						if (prob >= cf.vad_on) {
+						if (prob >= cf.vad_on || in_seg) {
 							t.speaking = 1;
 							t.start_frame = 0;
 							t.last_speech = 0;
@@ -379,20 +402,26 @@ proc_main(void *arg)
 			if (te == TURN_START) {
 				struct ev *e = ev_new(EV_SPEECH);
 
+				turn_fu = from_idle && no_name_needed();
 				if (e)
 					post(e);
 			} else if (te == TURN_END || te == TURN_MAX) {
 				listening = 0;
 				mode = M_THINK;
-				post_audio(EV_TURN, listen_from, by_oww, 0,
+				post_audio(EV_TURN, listen_from, by_oww, turn_fu,
 					   now_ms() - (te == TURN_END ? cf.end_silence : 0));
 			} else if (te == TURN_TIMEOUT) {
 				struct ev *e = ev_new(EV_TIMEOUT);
 
 				listening = 0;
 				mode = M_IDLE;
-				if (e)
+				if (e) {
+					e->by_oww = by_oww;
+					e->voiced = voiced;
+					if (by_oww)
+						e->pcm = hist_copy(listen_from, &e->n);
 					post(e);
+				}
 			}
 			continue;
 		}
@@ -430,6 +459,7 @@ proc_main(void *arg)
 				barge_frames = 0;
 				listening = 1;
 				by_oww = 0;
+				from_idle = turn_fu = 0;
 				listen_from = hist_pos - (long long)RATE * 6 / 10;
 				turn_begin(&t, &lp);
 				t.speaking = 1;
@@ -1268,6 +1298,8 @@ save_clip(const char *sub, const float *pcm, size_t n)
 
 	if (!cf.keep_wake_clips || !n || bench || vap.id)
 		return; /* while an approval waits the clip could hold the code */
+	if (vmode == VMODE_DICTATE)
+		return; /* dictated speech is never kept: it may be a password */
 	if (n > (size_t)RATE * 4)
 		n = (size_t)RATE * 4; /* the name is at the start */
 	snprintf(dir, sizeof dir, "%s/%s", cf.data, sub);
@@ -1791,7 +1823,6 @@ enroll(char *msg, size_t n)
 		snprintf(msg, n, "cannot write %s: %s", pp, strerror(errno));
 		goto out;
 	}
-	owner_clips = kept;
 	gate_setup();
 	{
 		/* a threshold a little under the weakest of the owner's own clips */
@@ -1854,14 +1885,18 @@ heard(struct ev *e)
 		return; /* idle speech without the name: not for ardai */
 	if (off < 0 && e->by_oww && cf.wake_confirm != CONFIRM_OFF && e->by_oww != wake_ok) {
 		/* the classifier fired, but Whisper did not hear the name: a false wake */
-		logf_("false wake (heard: %s)", text);
+		logf_("false wake%s (heard: %s)", e->followup ? ", kept as a follow-up" : "",
+		      vmode == VMODE_DICTATE ? "[dictation]" : text);
 		save_clip("false-wakes", e->pcm ? e->pcm : NULL, e->pcm ? e->n : 0);
-		wake_undo(); /* with the early check, ardai may still be talking */
-		return;
+		if (!e->followup) {
+			wake_undo(); /* with the early check, ardai may still be talking */
+			return;
+		}
+		tm.wake = "followup";
 	}
 	if (off >= 0) {
 		/* the name: the audio before the classifier fired (early confirm saved it) */
-		if (e->by_oww && e->by_oww != wake_ok)
+		if (e->by_oww && e->by_oww != wake_ok && !e->followup)
 			save_clip("wake-heard", e->pcm, e->n < (size_t)WAKE_BACK ? e->n : (size_t)WAKE_BACK);
 		/* the name while ardai talks: stop the old answer before the new question
 		 * (with Whisper as the wake word, or when the early check missed the name;
@@ -1945,7 +1980,7 @@ handle(struct ev *e)
 		break;
 	case EV_TURN:
 		set_mode(M_THINK);
-		asr_submit(e->pcm, e->n, A_TURN, e->by_oww, 0, e->t_end);
+		asr_submit(e->pcm, e->n, A_TURN, e->by_oww, e->followup, e->t_end);
 		e->pcm = NULL;
 		break;
 	case EV_SEGMENT:
@@ -1955,8 +1990,18 @@ handle(struct ev *e)
 		e->pcm = NULL;
 		break;
 	case EV_TIMEOUT:
-		earcon(0);
-		set_mode(M_IDLE);
+		if (e->by_oww && e->by_oww != wake_ok && cf.wake_confirm != CONFIRM_OFF && e->pcm) {
+			/* with speech in it, it may be a name Whisper missed: not a negative */
+			logf_("wake without a question (%s)", e->voiced ? "unsure" : "false");
+			save_clip(e->voiced ? "wake-unsure" : "false-wakes", e->pcm,
+				  e->n < (size_t)WAKE_BACK ? e->n : (size_t)WAKE_BACK);
+		}
+		if (early_confirm && e->by_oww && e->by_oww != wake_ok) {
+			wake_undo(); /* ardai never reacted to it: no sound either */
+		} else {
+			earcon(0);
+			set_mode(M_IDLE);
+		}
 		if (bench || input_ended)
 			quit = 1;
 		break;
@@ -2096,7 +2141,7 @@ ctl_line(struct client *c, const char *line)
 			cJSON_AddNumberToObject(o, "commands", cmds.n);
 		}
 	} else if (!strcmp(op, "enroll")) {
-		char msg[600];
+		char msg[CONF_PATH + 200];
 		int rc = enroll(msg, sizeof msg);
 
 		o = state_obj(rc == 0 ? "ok" : "error");
