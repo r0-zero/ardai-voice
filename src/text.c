@@ -471,7 +471,6 @@ speak_number(const char *s, int tr, struct sbuf *b)
 			number(strtoll(digits, NULL, 10), tr, w, sizeof w);
 			sb_word(b, w);
 			i = j;
-			a = 0; /* the fraction below is read from i */
 			if (s[i] == dsep && isdigit((unsigned char)s[i + 1])) {
 				dl = strspn(s + i + 1, "0123456789");
 				fraction(s + i + 1, dl, tr, w2, sizeof w2);

@@ -146,7 +146,7 @@ static long long last_typed_ms; /* main thread: dictation, for the space between
 static pthread_mutex_t spkmu = PTHREAD_MUTEX_INITIALIZER;
 static struct spk *spk;
 static float *owner;
-static int owner_dim, owner_clips;
+static int owner_dim;
 static atomic_int gate_on;      /* turns are measured, and only the owner's pass */
 
 static long long
@@ -1823,7 +1823,6 @@ enroll(char *msg, size_t n)
 		snprintf(msg, n, "cannot write %s: %s", pp, strerror(errno));
 		goto out;
 	}
-	owner_clips = kept;
 	gate_setup();
 	{
 		/* a threshold a little under the weakest of the owner's own clips */
@@ -2142,7 +2141,7 @@ ctl_line(struct client *c, const char *line)
 			cJSON_AddNumberToObject(o, "commands", cmds.n);
 		}
 	} else if (!strcmp(op, "enroll")) {
-		char msg[600];
+		char msg[CONF_PATH + 200];
 		int rc = enroll(msg, sizeof msg);
 
 		o = state_obj(rc == 0 ? "ok" : "error");
