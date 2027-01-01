@@ -35,5 +35,13 @@ enum fast_result fast_ask(struct fast *f, const char *question, const char *lang
 /* forgets the kept exchanges (after a hand-off to ardaid, which has the conversation) */
 void fast_forget(struct fast *f);
 
+/*
+ * The memory every model on this PC gets: Claude Code's CLAUDE.md in claude_dir (NULL:
+ * $CLAUDE_CONFIG_DIR, else ~/.local/claude) with the files its "@path" lines import
+ * (ardai-sync's MODEL.md, ...), so the fast lane knows what ardai and Claude know. Read for
+ * every question; malloc'd, "" when there is none.
+ */
+char *fast_memory(const char *claude_dir);
+
 /* the marker the model answers with to hand the question to ardaid */
 #define FAST_HANDOFF_MARK "[[ardai]]"
