@@ -134,6 +134,10 @@ struct conf {
 	int voice_approve;               /* 1 auto: when the speaker gate has a profile; 0 off */
 	float speaker_threshold_approve; /* the stricter cosine an approval needs */
 	int approve_listen;              /* s to answer an approval after it was read out */
+	/* one more check after "onayla N" (factor.h): a command, "" none */
+	char approve_factor[CONF_TEXT];
+	int approve_factor_unavailable;  /* when it cannot check (exit 2): 0 voice goes on, 1 deny */
+	int approve_factor_timeout;      /* s */
 };
 
 void conf_defaults(struct conf *c);

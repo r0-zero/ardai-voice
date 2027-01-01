@@ -39,6 +39,7 @@
 #include "audio.h"
 #include "conf.h"
 #include "cmd.h"
+#include "factor.h"
 #include "fast.h"
 #include "fifo.h"
 #include "oww.h"
@@ -119,10 +120,13 @@ static struct {
 	long id;       /* ardaid's approval id; 0: none */
 	int challenge; /* the number to say: 10..99, new for every approval */
 	int needs_code;
-	int stage;     /* 1: waiting for "onayla N", 2: waiting for the code */
+	int stage;     /* 1: waiting for "onayla N", 2: waiting for the code,
+			  3: approve_factor is checking (the face) */
 	int tries;     /* wrong numbers */
 	int quiet;     /* the read-out is playing: go idle once it is over */
 } vap;
+static struct factor fx = {.fd = -1}; /* main thread: approve_factor while it runs */
+static long long factor_deadline;
 static int wrong_codes;           /* main thread: TOTP codes ardaid sent back as wrong */
 static long long wrong_since, sudo_voice_locked_until;
 static atomic_int quit;
@@ -1077,6 +1081,7 @@ stop_all(const char *why)
 	}
 	end_question();
 	answer_done = 1;
+	factor_stop(&fx);
 	vap.id = 0;
 	approve_until = 0;
 	logf_("stopped (%s)", why);
@@ -1421,6 +1426,7 @@ approval_asked(cJSON *d)
 
 	if (!title || !*title)
 		title = en() ? "a step" : "bir adım";
+	factor_stop(&fx); /* a check still running belongs to the approval before this one */
 	if (retry && code && id == vap.id) {
 		/* ardai-root said the code was wrong: three in ten minutes lock voice sudo */
 		if (now_ms() - wrong_since > 600000)
@@ -1464,6 +1470,7 @@ approval_asked(cJSON *d)
 static void
 approval_done(const char *said)
 {
+	factor_stop(&fx);
 	vap.id = 0;
 	vap.stage = 0;
 	approve_until = 0;
@@ -1495,6 +1502,92 @@ approval_send(int ok, char *code, char *err, size_t n)
 		snprintf(err, n, "%s", cJSON_GetStringValue(cJSON_GetObjectItem(a, "msg")) ?: "refused");
 	cJSON_Delete(a);
 	return rc;
+}
+
+/* the number (and the outside check, if any) passed: the code, or the approval itself */
+static void
+approval_granted(void)
+{
+	char err[300];
+
+	if (vap.needs_code) {
+		vap.stage = 2;
+		vap.quiet = 1;
+		speak(en() ? "Say code, then the six digits one by one."
+			   : "Kod de, sonra altı rakamı tek tek söyle.");
+		return;
+	}
+	if (approval_send(1, NULL, err, sizeof err) < 0) {
+		logf_("approval: %s", err);
+		approval_done(en() ? "ardai did not take the approval." : "ardai onayı almadı.");
+	} else {
+		approval_done(en() ? "Approved." : "Onaylandı.");
+	}
+}
+
+/* ---- approve_factor (factor.h): one more check, such as ardai-face ---- */
+
+static void
+factor_said(const char *s, void *ud)
+{
+	speak(s);
+}
+
+static void
+approval_factor_begin(void)
+{
+	char err[300];
+
+	if (factor_start(&fx, cf.approve_factor, err, sizeof err) < 0) {
+		logf_("approve_factor: %s", err);
+		approval_done(en() ? "The extra check did not start. Approve on the screen."
+				   : "Ek kontrol başlamadı. Ekrandan onaylayabilirsin.");
+		return;
+	}
+	vap.stage = 3;
+	vap.quiet = 0;
+	factor_deadline = now_ms() + (long long)cf.approve_factor_timeout * 1000;
+	/* "reddet" and "dur" are heard without the name while it checks */
+	approve_until = factor_deadline;
+	set_mode(M_IDLE);
+	logf_("approval %ld: approve_factor started", vap.id);
+}
+
+/* the main loop, after poll: its prompts, then its result */
+static void
+approval_factor_poll(int timed_out)
+{
+	enum factor_result r = timed_out ? FACTOR_FAIL : factor_poll(&fx, factor_said, NULL);
+	char s[700];
+
+	if (r == FACTOR_RUNNING)
+		return;
+	if (timed_out) {
+		factor_stop(&fx);
+		snprintf(fx.reason, sizeof fx.reason, "timeout");
+		fx.last_say[0] = 0;
+	}
+	logf_("approval %ld: approve_factor %s (%s)", vap.id,
+	      r == FACTOR_OK ? "passed" : r == FACTOR_UNAVAILABLE ? "could not check" : "failed",
+	      fx.reason);
+	approve_until = 0;
+	if (r == FACTOR_OK) {
+		approval_granted();
+		return;
+	}
+	if (r == FACTOR_UNAVAILABLE && !cf.approve_factor_unavailable) {
+		speak(en() ? "The extra check is not available, I go on by voice alone."
+			   : "Ek kontrol şu an yapılamıyor, yalnızca sesle devam ediyorum.");
+		approval_granted();
+		return;
+	}
+	snprintf(s, sizeof s, "%s%s%s", fx.last_say,
+		 fx.last_say[0] ? " " : "",
+		 r == FACTOR_UNAVAILABLE
+			 ? (en() ? "The extra check is not available. Approve on the screen."
+				 : "Ek kontrol şu an yapılamıyor. Ekrandan onaylayabilirsin.")
+			 : (en() ? "Approve on the screen." : "Ekrandan onaylayabilirsin."));
+	approval_done(s);
 }
 
 /* a turn while an approval waits: 1 when it was about the approval (the turn ends) */
@@ -1535,19 +1628,10 @@ approval_turn(const char *text, float spk)
 			vap.quiet = 1;
 			return 1;
 		}
-		if (vap.needs_code) {
-			vap.stage = 2;
-			vap.quiet = 1;
-			speak(en() ? "Say code, then the six digits one by one."
-				   : "Kod de, sonra altı rakamı tek tek söyle.");
-			return 1;
-		}
-		if (approval_send(1, NULL, err, sizeof err) < 0) {
-			logf_("approval: %s", err);
-			approval_done(en() ? "ardai did not take the approval." : "ardai onayı almadı.");
-		} else {
-			approval_done(en() ? "Approved." : "Onaylandı.");
-		}
+		if (cf.approve_factor[0])
+			approval_factor_begin();
+		else
+			approval_granted();
 		return 1;
 	}
 	if (k == VA_CODE && vap.stage == 2) {
@@ -2330,6 +2414,8 @@ main(int argc, char **argv)
 			pf[np++] = (struct pollfd){.fd = ctl_fd, .events = POLLIN};
 		if (ac)
 			pf[np++] = (struct pollfd){.fd = ardaic_fd(ac), .events = POLLIN};
+		if (factor_fd(&fx) >= 0)
+			pf[np++] = (struct pollfd){.fd = factor_fd(&fx), .events = POLLIN};
 		for (int i = 0; i < MAX_CLIENTS; i++)
 			if (clients[i].fd >= 0) {
 				cidx[nc++] = i;
@@ -2360,6 +2446,11 @@ main(int argc, char **argv)
 					memset(&clients[slot], 0, sizeof clients[slot]);
 					clients[slot].fd = fd;
 				}
+			} else if (pf[i].fd == factor_fd(&fx)) {
+				if (vap.id && vap.stage == 3)
+					approval_factor_poll(0);
+				else
+					factor_stop(&fx);
 			} else if (ac && pf[i].fd == ardaic_fd(ac)) {
 				struct ardaic *cur = ac;
 				int rc;
@@ -2383,13 +2474,19 @@ main(int argc, char **argv)
 						ctl_read(&clients[cidx[k]]);
 			}
 		}
+		if (vap.id && vap.stage == 3 && now_ms() > factor_deadline) {
+			logf_("approval %ld: approve_factor took longer than %d s", vap.id,
+			      cf.approve_factor_timeout);
+			approval_factor_poll(1);
+		}
 		/* an approval was read out: listen for its answer without the name */
 		if (vap.id && vap.quiet && !tts_busy && !playing && !fifo_len(&play)) {
 			vap.quiet = 0;
 			approve_until = now_ms() + (long long)cf.approve_listen * 1000;
 			set_mode(M_IDLE);
 		}
-		if (vap.id && !vap.quiet && approve_until && now_ms() > approve_until) {
+		if (vap.id && vap.stage != 3 && !vap.quiet && approve_until &&
+		    now_ms() > approve_until) {
 			logf_("approval %ld: no answer by voice, it stays on the screen", vap.id);
 			approval_done(en() ? "The approval stays on the screen."
 					   : "Onay ekranda bekliyor.");
