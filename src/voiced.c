@@ -286,6 +286,13 @@ listen_params(void)
 	return p;
 }
 
+/* idle speech that needs no name: a follow-up, or command and dictation modes */
+static int
+no_name_needed(void)
+{
+	return now_ms() < followup_until || vmode != VMODE_WAKE;
+}
+
 static void *
 proc_main(void *arg)
 {
@@ -366,7 +373,7 @@ proc_main(void *arg)
 						voiced = hist_pos - last_voice < WAKE_BACK;
 						/* the window may still be open when ardai answers again */
 						from_idle = m == M_IDLE;
-						turn_fu = from_idle && now_ms() < followup_until;
+						turn_fu = from_idle && no_name_needed();
 						/* it fired inside a follow-up question: that is the turn */
 						int in_seg = turn_fu && seg_from >= 0;
 						if (in_seg && seg_from < listen_from)
@@ -395,7 +402,7 @@ proc_main(void *arg)
 			if (te == TURN_START) {
 				struct ev *e = ev_new(EV_SPEECH);
 
-				turn_fu = from_idle && now_ms() < followup_until;
+				turn_fu = from_idle && no_name_needed();
 				if (e)
 					post(e);
 			} else if (te == TURN_END || te == TURN_MAX) {
@@ -1291,6 +1298,8 @@ save_clip(const char *sub, const float *pcm, size_t n)
 
 	if (!cf.keep_wake_clips || !n || bench || vap.id)
 		return; /* while an approval waits the clip could hold the code */
+	if (vmode == VMODE_DICTATE)
+		return; /* dictated speech is never kept: it may be a password */
 	if (n > (size_t)RATE * 4)
 		n = (size_t)RATE * 4; /* the name is at the start */
 	snprintf(dir, sizeof dir, "%s/%s", cf.data, sub);
@@ -1877,7 +1886,8 @@ heard(struct ev *e)
 		return; /* idle speech without the name: not for ardai */
 	if (off < 0 && e->by_oww && cf.wake_confirm != CONFIRM_OFF && e->by_oww != wake_ok) {
 		/* the classifier fired, but Whisper did not hear the name: a false wake */
-		logf_("false wake%s (heard: %s)", e->followup ? ", kept as a follow-up" : "", text);
+		logf_("false wake%s (heard: %s)", e->followup ? ", kept as a follow-up" : "",
+		      vmode == VMODE_DICTATE ? "[dictation]" : text);
 		save_clip("false-wakes", e->pcm ? e->pcm : NULL, e->pcm ? e->n : 0);
 		if (!e->followup) {
 			wake_undo(); /* with the early check, ardai may still be talking */
