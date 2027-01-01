@@ -76,6 +76,9 @@ conf_defaults(struct conf *c)
 	S(c->speaker_model, "wespeaker_en_voxceleb_CAM++.onnx");
 	S(c->speaker_provider, "cpu");
 	c->speaker_threshold = 0.55f;
+	c->voice_approve = 1;
+	c->speaker_threshold_approve = 0.65f;
+	c->approve_listen = 45;
 }
 
 const char *
@@ -245,6 +248,8 @@ set(struct conf *c, const char *k, const char *v)
 	PATHKEY(speaker_profile)
 	TEXTKEY(speaker_provider)
 	NUMKEY(speaker_threshold, 0.05, 0.99)
+	NUMKEY(speaker_threshold_approve, 0.05, 0.99)
+	NUMKEY(approve_listen, 10, 300)
 #undef PATHKEY
 #undef TEXTKEY
 #undef NUMKEY
@@ -276,6 +281,11 @@ set(struct conf *c, const char *k, const char *v)
 		return boolean(v, &c->fast);
 	if (!strcmp(k, "earcon"))
 		return boolean(v, &c->earcon);
+	if (!strcmp(k, "voice_approve")) {
+		static const char *const va_names[] = {"off", "auto", NULL};
+
+		return pick(v, va_names, &c->voice_approve);
+	}
 	if (!strcmp(k, "command_earcon"))
 		return boolean(v, &c->command_earcon);
 	if (!strcmp(k, "speaker_gate")) {

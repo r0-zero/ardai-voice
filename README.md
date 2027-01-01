@@ -31,7 +31,8 @@ mikrofon → Silero VAD → uyandırma kelimesi → cümle sonu → Whisper → 
 - Komutlar yalnızca `commands.conf` ve yerleşik tablodan gelir; söylenen söz yalnızca
   boşlukları doldurur (`{n}`, `{key}`), eylemi hiçbir zaman model seçmez.
 - Dikte edilen metin hiçbir modele gitmez ve günlüğe yazılmaz (parola olabilir).
-- Sesle hiçbir şey onaylanmaz (bu dalda değişmedi; sesle onay ardai tarafında gelecek). ardaid onay isterse ardai "Onayını bekliyorum: ... Ekrandan
+- **Sesle onay** yalnızca ses profilin varken açık (aşağıda, "Sesle onay"); profil yoksa onaylar
+  her zamanki gibi ekrandan verilir. ardaid onay isterse ardai "Onayını bekliyorum: ... Ekrandan
   onaylayabilirsin." der; onay her zamanki gibi ekrandan verilir.
 - Hızlı yoldaki model hiçbir araç kullanamaz, yalnızca konuşur.
 - Ses kaydı tutulmaz; yalnızca uyandırma kelimesi klipleri (en çok 4 saniye) eğitim için
@@ -154,9 +155,31 @@ geçer   <=> cos(v, owner.emb) >= speaker_threshold     (varsayılan 0.55)
    yazar ve bir eşik önerir. Kapı `speaker_gate=auto` ile o andan itibaren açık.
 4. Her turun benzerliği `turns.jsonl`'de `speaker` alanında; eşiği buna bakarak ayarla.
 
-Sınırlar: kapı birinin *sesinin kaydını* durdurmaz (kayıttan oynatılan senin sesin geçer).
-Onaylar için ayrıca rastgele 2 haneli sayı ve yüz kontrolü gelecek (ardai tarafı); sudo
-her zaman ardai-root'un TOTP doğrulamasıyla kalır.
+Sınırlar: kapı birinin *sesinin kaydını* durdurmaz (kayıttan oynatılan senin sesin geçer);
+onaylardaki rastgele sayı bu yüzden var.
+
+### Sesle onay
+
+ardaid bir adım için onay isterse (ardai-voice'un sorduğu soruda):
+
+```
+ardaid: approval {id, title, detail, code}
+  -> "Onay gerekiyor: <title>. <detail>. Onaylamak için onayla 42 de, reddetmek için reddet."
+     (42: her onayda yeni, rastgele 10-99)
+  -> 45 sn ad gerekmeden dinler (approve_listen)
+sen: "onayla 42"   kapı: cos >= speaker_threshold_approve (0.65) ve sayı tutmalı
+  code=false -> ardaid'e {op:approve, id, ok:true, by:"voice"}
+  code=true  -> "Kod de, sonra altı rakamı tek tek söyle."  sen: "kod 1 2 3 4 5 6"
+              -> kod yalnızca ardaid'e gider, ardai-root doğrular
+sen: "reddet" -> ok:false
+```
+
+- Yanlış sayı üç kez: sesle onay kapanır, onay ekranda kalır.
+- ardai-root üç yanlış kodu 10 dakika içinde geri çevirirse sesle sudo 10 dakika kilitlenir.
+- Kod hiçbir modele, günlüğe ya da dosyaya yazılmaz; onay beklerken uyandırma klibi de
+  kaydedilmez. ardai konuşurken duyulan ses onay sayılmaz.
+- "dur" her şeyi iptal eder, bekleyen onay dahil.
+- `voice_approve=off` ile kapanır.
 
 ## pdwm ve pdwmbar
 

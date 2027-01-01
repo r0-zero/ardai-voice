@@ -9,6 +9,7 @@
 #include "act.h"
 #include "cmd.h"
 #include "t.h"
+#include "vapprove.h"
 
 static struct cmds C;
 
@@ -219,6 +220,29 @@ pdwm(void)
 	CHECK(act_run(&a, err, sizeof err) < 0);
 }
 
+static void
+approvals(void)
+{
+	long v = -1;
+	char code[16];
+
+	CHECK(va_parse("Onayla 42.", &v, code, sizeof code) == VA_APPROVE && v == 42);
+	CHECK(va_parse("evet onayla kırk iki", &v, code, sizeof code) == VA_APPROVE && v == 42);
+	CHECK(va_parse("approve seventeen", &v, code, sizeof code) == VA_APPROVE && v == 17);
+	CHECK(va_parse("onayla", &v, code, sizeof code) == VA_NONE);
+	CHECK(va_parse("onayla 42 ve sil", &v, code, sizeof code) == VA_NONE); /* the whole utterance */
+	CHECK(va_parse("Reddet.", &v, code, sizeof code) == VA_DENY);
+	CHECK(va_parse("hayır", &v, code, sizeof code) == VA_DENY);
+	CHECK(va_parse("kod 1 2 3 4 5 6", &v, code, sizeof code) == VA_CODE && !strcmp(code, "123456"));
+	CHECK(va_parse("Kod bir iki üç dört beş altı.", &v, code, sizeof code) == VA_CODE &&
+	      !strcmp(code, "123456"));
+	CHECK(va_parse("code 123 456", &v, code, sizeof code) == VA_CODE && !strcmp(code, "123456"));
+	CHECK(va_parse("kod 12345", &v, code, sizeof code) == VA_NONE && !code[0]); /* five */
+	CHECK(va_parse("kod 1234567", &v, code, sizeof code) == VA_NONE && !code[0]);
+	CHECK(va_parse("kod on iki", &v, code, sizeof code) == VA_NONE && !code[0]);
+	CHECK(va_parse("tag üç", &v, code, sizeof code) == VA_NONE);
+}
+
 int
 main(void)
 {
@@ -235,6 +259,7 @@ main(void)
 	RUN(actions);
 	RUN(apps);
 	RUN(pdwm);
+	RUN(approvals);
 	cmds_free(&C);
 	DONE();
 }

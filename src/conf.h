@@ -129,6 +129,11 @@ struct conf {
 	char speaker_profile[CONF_PATH]; /* "" DATA/speaker/owner.emb */
 	char speaker_provider[16];
 	float speaker_threshold;         /* cosine for questions, commands and dictation */
+
+	/* approvals by voice (vapprove.h) */
+	int voice_approve;               /* 1 auto: when the speaker gate has a profile; 0 off */
+	float speaker_threshold_approve; /* the stricter cosine an approval needs */
+	int approve_listen;              /* s to answer an approval after it was read out */
 };
 
 void conf_defaults(struct conf *c);

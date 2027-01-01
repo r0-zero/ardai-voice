@@ -117,3 +117,11 @@
 #speaker_profile=
 # cosine to your profile; ardai-voice enroll suggests one, turns.jsonl logs "speaker"
 #speaker_threshold=0.55
+
+# ---- approvals by voice ----
+# auto: on once the speaker gate has your profile; off: approvals stay on the screen
+#voice_approve=auto
+# the stricter cosine an approval needs
+#speaker_threshold_approve=0.65
+# seconds to answer an approval after it is read out
+#approve_listen=45
