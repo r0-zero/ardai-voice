@@ -32,7 +32,7 @@ LIBS = -L$(SHERPA)/lib -lsherpa-onnx-c-api -lonnxruntime \
 
 CORE = src/fast.o src/conf.o src/wav.o src/audio.o src/ort.o src/vad.o src/oww.o src/turn.o \
        src/text.o src/asr.o src/tts.o src/fifo.o src/ardaic.o src/cmd.o src/act.o src/xin.o \
-       src/spk.o
+       src/spk.o src/vapprove.o
 
 TESTS = $(patsubst tests/%.c,tests/bin/%,$(wildcard tests/test_*.c))
 

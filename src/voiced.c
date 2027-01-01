@@ -31,6 +31,7 @@
 
 #include <cjson/cJSON.h>
 #include <dirent.h>
+#include <sys/random.h>
 
 #include "act.h"
 #include "ardaic.h"
@@ -45,6 +46,7 @@
 #include "text.h"
 #include "tts.h"
 #include "turn.h"
+#include "vapprove.h"
 #include "vad.h"
 #include "wav.h"
 #include "xin.h"
@@ -111,6 +113,18 @@ static struct audio_out *aout;
 static struct fifo play;
 static atomic_int mode = M_IDLE;
 static atomic_llong followup_until; /* ms: speech before this needs no wake word */
+static atomic_llong approve_until;  /* ms: an approval read out waits for its answer */
+/* main thread: the approval being answered by voice (vapprove.h) */
+static struct {
+	long id;       /* ardaid's approval id; 0: none */
+	int challenge; /* the number to say: 10..99, new for every approval */
+	int needs_code;
+	int stage;     /* 1: waiting for "onayla N", 2: waiting for the code */
+	int tries;     /* wrong numbers */
+	int quiet;     /* the read-out is playing: go idle once it is over */
+} vap;
+static int wrong_codes;           /* main thread: TOTP codes ardaid sent back as wrong */
+static long long wrong_since, sudo_voice_locked_until;
 static atomic_int quit;
 static atomic_int listen_now;   /* ctl "listen": the proc thread starts a turn */
 static int evfd = -1;
@@ -386,7 +400,8 @@ proc_main(void *arg)
 		{
 			/* command and dictation modes need no name, but never while ardai talks:
 			   its own voice must not become a command */
-			int fu = now_ms() < followup_until || (vmode != VMODE_WAKE && m == M_IDLE);
+			int fu = now_ms() < followup_until || now_ms() < approve_until ||
+				 (vmode != VMODE_WAKE && m == M_IDLE);
 
 			if ((asr_wake || fu) && (m == M_IDLE || (asr_wake && m == M_SPEAK))) {
 				enum turn_event te = turn_feed(&idle_t, prob);
@@ -1062,8 +1077,12 @@ stop_all(const char *why)
 	}
 	end_question();
 	answer_done = 1;
+	vap.id = 0;
+	approve_until = 0;
 	logf_("stopped (%s)", why);
 }
+
+static void approval_asked(cJSON *d);
 
 static void
 on_ardai(cJSON *m, void *ud)
@@ -1116,18 +1135,8 @@ on_ardai(cJSON *m, void *ud)
 		text_split_feed(&split, t);
 		drain_sentences(0);
 	} else if (!strcmp(type, "approval")) {
-		const char *title = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "title")) : NULL;
-		char s[512];
-
-		/* approvals are never given by voice: they stay on the screen and the phone */
 		drain_sentences(1);
-		if (!title || !*title)
-			title = en() ? "a step" : "bir adım";
-		snprintf(s, sizeof s,
-			 en() ? "I need your approval for %s. It is on the screen."
-			      : "Onayını bekliyorum: %s. Ekrandan onaylayabilirsin.",
-			 title);
-		speak(s);
+		approval_asked(d);
 	} else if (!strcmp(type, "done")) {
 		drain_sentences(1);
 		answer_done = 1;
@@ -1257,8 +1266,8 @@ save_clip(const char *sub, const float *pcm, size_t n)
 	struct tm lt;
 	int16_t *s;
 
-	if (!cf.keep_wake_clips || !n || bench)
-		return;
+	if (!cf.keep_wake_clips || !n || bench || vap.id)
+		return; /* while an approval waits the clip could hold the code */
 	if (n > (size_t)RATE * 4)
 		n = (size_t)RATE * 4; /* the name is at the start */
 	snprintf(dir, sizeof dir, "%s/%s", cf.data, sub);
@@ -1379,6 +1388,182 @@ wake_undo(void)
 	set_mode(!answer_done || tts_busy || playing ? M_SPEAK : M_IDLE);
 }
 
+
+
+/* ---- approvals by voice (vapprove.h) ---- */
+
+static int
+voice_approve_on(void)
+{
+	return cf.voice_approve && gate_on && owner;
+}
+
+static int
+challenge_number(void)
+{
+	unsigned char b = 0;
+
+	if (getrandom(&b, 1, 0) != 1)
+		b = (unsigned char)(now_ms() & 0xff);
+	return 10 + b % 90;
+}
+
+/* ardaid asks for an approval of the question being answered */
+static void
+approval_asked(cJSON *d)
+{
+	const char *title = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "title")) : NULL;
+	const char *detail = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "detail")) : NULL;
+	const char *retry = d ? cJSON_GetStringValue(cJSON_GetObjectItem(d, "retry")) : NULL;
+	int code = d && cJSON_IsTrue(cJSON_GetObjectItem(d, "code"));
+	long id = d ? (long)cJSON_GetNumberValue(cJSON_GetObjectItem(d, "id")) : 0;
+	char s[900], det[240];
+
+	if (!title || !*title)
+		title = en() ? "a step" : "bir adım";
+	if (retry && code && id == vap.id) {
+		/* ardai-root said the code was wrong: three in ten minutes lock voice sudo */
+		if (now_ms() - wrong_since > 600000)
+			wrong_codes = 0, wrong_since = now_ms();
+		if (++wrong_codes >= 3) {
+			sudo_voice_locked_until = now_ms() + 600000;
+			wrong_codes = 0;
+			logf_("approval: three wrong codes, voice sudo locked for 10 minutes");
+		}
+	}
+	if (!voice_approve_on() || id <= 0 || (code && now_ms() < sudo_voice_locked_until)) {
+		vap.id = 0;
+		snprintf(s, sizeof s,
+			 code && now_ms() < sudo_voice_locked_until
+				 ? (en() ? "Voice sudo is locked for a while after three wrong codes. "
+					   "Approve %s on the screen."
+					 : "Üç yanlış koddan sonra sesle sudo bir süre kilitli. %s için "
+					   "ekrandan onay ver.")
+				 : (en() ? "I need your approval for %s. It is on the screen."
+					 : "Onayını bekliyorum: %s. Ekrandan onaylayabilirsin."),
+			 title);
+		speak(s);
+		return;
+	}
+	/* what will run, read back, then a new number: an old recording of "yes" cannot answer */
+	snprintf(det, sizeof det, "%s", detail ? detail : "");
+	vap.id = id;
+	vap.challenge = challenge_number();
+	vap.needs_code = code;
+	vap.stage = 1;
+	vap.tries = 0;
+	vap.quiet = 1;
+	snprintf(s, sizeof s,
+		 en() ? "Approval: %s. %s. To approve, say: approve %d. To refuse, say: deny."
+		      : "Onay gerekiyor: %s. %s. Onaylamak için onayla %d de, reddetmek için reddet.",
+		 title, det, vap.challenge);
+	speak(s);
+	logf_("approval %ld read out, waiting for the owner's voice", id);
+}
+
+static void
+approval_done(const char *said)
+{
+	vap.id = 0;
+	vap.stage = 0;
+	approve_until = 0;
+	if (said)
+		speak(said);
+	set_mode(M_THINK); /* the question goes on */
+}
+
+/* answers ardaid; the code (may be NULL) is wiped here */
+static int
+approval_send(int ok, char *code, char *err, size_t n)
+{
+	cJSON *r = cJSON_CreateObject(), *a;
+	int rc = -1;
+
+	cJSON_AddStringToObject(r, "op", "approve");
+	cJSON_AddNumberToObject(r, "id", (double)vap.id);
+	cJSON_AddBoolToObject(r, "ok", ok);
+	cJSON_AddStringToObject(r, "by", "voice");
+	if (code)
+		cJSON_AddStringToObject(r, "code", code);
+	a = ardaic_call(cf.ardai_socket[0] ? cf.ardai_socket : NULL, r, 3000, err, n);
+	if (code)
+		memset(code, 0, strlen(code));
+	cJSON_Delete(r); /* the request held the code: free it now */
+	if (a && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(a, "type")) ?: "", "ok"))
+		rc = 0;
+	else if (a)
+		snprintf(err, n, "%s", cJSON_GetStringValue(cJSON_GetObjectItem(a, "msg")) ?: "refused");
+	cJSON_Delete(a);
+	return rc;
+}
+
+/* a turn while an approval waits: 1 when it was about the approval (the turn ends) */
+static int
+approval_turn(const char *text, float spk)
+{
+	char code[16], err[300];
+	long num = -1;
+	int k;
+
+	if (!vap.id)
+		return 0;
+	k = va_parse(text, &num, code, sizeof code);
+	if (k == VA_NONE)
+		return 0;
+	if (gate_on && spk < cf.speaker_threshold_approve) {
+		memset(code, 0, sizeof code);
+		logf_("approval: speaker %.2f < %.2f, not accepted", spk, cf.speaker_threshold_approve);
+		speak(en() ? "I could not be sure it was you. Approve on the screen."
+			   : "Sen olduğundan emin olamadım. Ekrandan onaylayabilirsin.");
+		vap.quiet = 1; /* back to listening once this is said */
+		return 1;
+	}
+	if (k == VA_DENY) {
+		if (approval_send(0, NULL, err, sizeof err) < 0)
+			logf_("approval: %s", err);
+		approval_done(en() ? "Denied." : "Reddedildi.");
+		return 1;
+	}
+	if (k == VA_APPROVE && vap.stage == 1) {
+		if (num != vap.challenge) {
+			if (++vap.tries >= 3) {
+				approval_done(en() ? "Wrong number three times. Approve on the screen."
+						   : "Üç kez yanlış sayı. Ekrandan onaylayabilirsin.");
+				return 1;
+			}
+			speak(en() ? "That was not the number." : "Sayı tutmadı.");
+			vap.quiet = 1;
+			return 1;
+		}
+		if (vap.needs_code) {
+			vap.stage = 2;
+			vap.quiet = 1;
+			speak(en() ? "Say code, then the six digits one by one."
+				   : "Kod de, sonra altı rakamı tek tek söyle.");
+			return 1;
+		}
+		if (approval_send(1, NULL, err, sizeof err) < 0) {
+			logf_("approval: %s", err);
+			approval_done(en() ? "ardai did not take the approval." : "ardai onayı almadı.");
+		} else {
+			approval_done(en() ? "Approved." : "Onaylandı.");
+		}
+		return 1;
+	}
+	if (k == VA_CODE && vap.stage == 2) {
+		int rc = approval_send(1, code, err, sizeof err);
+
+		memset(code, 0, sizeof code);
+		if (rc < 0)
+			logf_("approval: %s", err);
+		/* a wrong code comes back from ardaid as the same approval again */
+		approval_done(rc < 0 ? (en() ? "ardai did not take the code." : "ardai kodu almadı.")
+				     : (en() ? "Code sent." : "Kodu ilettim."));
+		return 1;
+	}
+	memset(code, 0, sizeof code);
+	return 0;
+}
 
 /* ---- hands-free: modes, commands, dictation, the speaker gate ---- */
 
@@ -1681,7 +1866,7 @@ heard(struct ev *e)
 		/* the name while ardai talks: stop the old answer before the new question
 		 * (with Whisper as the wake word, or when the early check missed the name;
 		 * a confirmed classifier wake has stopped it already) */
-		if (!answer_done || tts_busy || playing)
+		if ((!answer_done || tts_busy || playing) && !vap.id)
 			stop_all("wake word");
 		text += off;
 	}
@@ -1706,6 +1891,14 @@ heard(struct ev *e)
 		/* not the owner's voice (a video, someone in the room): nothing happens */
 		logf_("speaker gate: %.2f < %.2f, ignored", e->spk, cf.speaker_threshold);
 		wake_undo();
+		return;
+	}
+	if (vap.id && approval_turn(text, e->spk))
+		return;
+	if (vap.id) {
+		/* anything else while an approval waits: not a command, not dictation */
+		logf_("approval waiting: not an answer, ignored");
+		set_mode(M_IDLE);
 		return;
 	}
 	if (vmode == VMODE_DICTATE) {
@@ -2189,6 +2382,17 @@ main(int argc, char **argv)
 					if (clients[cidx[k]].fd == pf[i].fd)
 						ctl_read(&clients[cidx[k]]);
 			}
+		}
+		/* an approval was read out: listen for its answer without the name */
+		if (vap.id && vap.quiet && !tts_busy && !playing && !fifo_len(&play)) {
+			vap.quiet = 0;
+			approve_until = now_ms() + (long long)cf.approve_listen * 1000;
+			set_mode(M_IDLE);
+		}
+		if (vap.id && !vap.quiet && approve_until && now_ms() > approve_until) {
+			logf_("approval %ld: no answer by voice, it stays on the screen", vap.id);
+			approval_done(en() ? "The approval stays on the screen."
+					   : "Onay ekranda bekliyor.");
 		}
 		/* the answer is over when ardaid is done and everything has been heard */
 		if (answer_done && (mode == M_THINK || mode == M_SPEAK) && !tts_busy && !playing &&
